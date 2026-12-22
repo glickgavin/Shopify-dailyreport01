@@ -633,12 +633,23 @@ export default async function MugFulfillmentPage({ searchParams }: Props) {
 
                       {/* Tile */}
                       <td style={{ padding: '0.55rem 0.875rem' }}>
-                        <span
-                          title={job.tile_id ?? ''}
-                          style={{ fontFamily: 'var(--font-mono)', fontSize: '0.72rem', color: 'var(--muted)', cursor: 'help' }}
-                        >
-                          {job.tile_id ? job.tile_id.slice(0, 8) + '…' : '—'}
-                        </span>
+                        {(job.tile_id || (job as any).tile_override_url) ? (
+                          <a href={`/api/jobs/tile-preview?job=${job.id}`} target="_blank" rel="noreferrer" title={job.tile_id ?? ''} style={{ display: 'inline-flex', alignItems: 'center', gap: 8, textDecoration: 'none' }}>
+                            {/* eslint-disable-next-line @next/next/no-img-element */}
+                            <img
+                              src={`/api/jobs/tile-preview?job=${job.id}`}
+                              alt="artwork"
+                              width={44}
+                              height={44}
+                              style={{ width: 44, height: 44, objectFit: 'cover', borderRadius: 6, border: '1px solid var(--border)', background: 'var(--neutral-100)' }}
+                            />
+                            <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.72rem', color: 'var(--muted)' }}>
+                              {job.tile_id ? job.tile_id.slice(0, 8) + '…' : 'override'}
+                            </span>
+                          </a>
+                        ) : (
+                          <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.72rem', color: 'var(--muted)' }}>—</span>
+                        )}
                       </td>
 
                       {/* PDF */}
