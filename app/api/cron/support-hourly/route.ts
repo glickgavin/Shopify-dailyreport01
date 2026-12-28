@@ -5,6 +5,7 @@ import { findNewlyReachable } from '@/lib/support/retry-missing';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
+export const fetchCache = 'force-no-store'; // without this Next.js may answer a repeated read, or a repeated write, from its own store
 export const maxDuration = 300;
 
 // Works the VIP credit cases in Slack once an hour. It is called every ten minutes, so the first run comes
