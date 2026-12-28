@@ -2,9 +2,7 @@
    DB: SUPPORT_TEST_PSQL="psql -h ... -d t1"   Run: npx tsx tests/support-flow.test.ts */
 import { execFileSync } from 'child_process';
 import assert from 'assert';
-import { createHmac } from 'crypto';
-import { answer, openMissed, press, question, receive, saveEdit, sweep } from '../lib/support/flow';
-import { fromSlack } from '../lib/support/slack';
+import { hourly, openMissed, question } from '../lib/support/flow';
 import type { Case, Deps, Outcome, Talk } from '../lib/support/types';
 const Reader = require('../lib/support/read.js');
 
@@ -14,11 +12,12 @@ const sql = (s: string) => execFileSync(bin, [...base, '-U', 'postgres', '-Atq',
 const one = <T,>(s: string): T | null => { const o = sql(`select row_to_json(x) from (${s}) x`); return o ? JSON.parse(o.split('\n')[0]) : null; };
 const row = <T,>(s: string): T | null => { const o = sql(s.replace(/returning \*$/, 'returning row_to_json(support_cases.*)')); return o ? JSON.parse(o) : null; };
 
+const many = (where: string): Case[] => JSON.parse(sql(`select coalesce(json_agg(c order by created_at), '[]') from support_cases c where ${where}`));
 const YES = ['UANN', 'UBEN', 'UCARA'], EMAIL = 'ann@example.com', GID = 'gid://shopify/Customer/77';
-function world(o: { payments?: string[]; words?: string; note?: string } = {}) {
-  sql(`truncate support_cases, support_case_events cascade; truncate stripe_credit_invoices, stripe_credit_logs cascade; truncate support_old_balances; update support_config set enabled = true, live = true`);
+function world(o: { payments?: string[]; words?: string; note?: string; noMail?: boolean } = {}) {
+  sql(`truncate support_cases, support_case_events cascade; truncate stripe_credit_invoices, stripe_credit_logs cascade; truncate support_old_balances; update support_config set enabled = true, live = true, retry_missing = false, channels = '{C1}', approvers = '{${YES.join(',')}}', seen_ts = '1.0', run_at = null`);
   const w = {
-    credits: [] as { id: string; cents: number; at: string }[], posts: [] as string[], cards: new Map<string, string>(), only: [] as string[], forms: 0, sent: [] as string[],
+    credits: [] as { id: string; cents: number; at: string }[], posts: [] as string[], msgs: new Map<string, { text: string; all: string; by: string[]; edited: boolean }>(), asks: [] as { ts: string; user: string; text: string }[], sent: [] as string[],
     talk: { id: '900', email: EMAIL, shopifyId: '77', customerWroteAt: 100, replies: [] } as Talk,
     creditDoes: 'ok' as 'ok' | 'refuse' | 'lost' | 'late', mailDoes: 'ok' as 'ok' | 'refuse' | 'lost', creditCalls: 0, hasShopify: true, events: [] as any[],
   };
@@ -32,20 +31,22 @@ function world(o: { payments?: string[]; words?: string; note?: string } = {}) {
     }
     if (server === 'Shopify') return { data: { customers: { edges: !w.hasShopify || !/numberOfOrders note/.test(a.query) ? [] : [{ node: { id: GID, displayName: 'Ann <!channel> Mock', defaultEmailAddress: { emailAddress: EMAIL }, defaultAddress: { address1: '1 Test St', zip: '13492' }, createdAt: '2026-11-19T00:00:00Z', numberOfOrders: '0', note: o.note ?? null, orders: { edges: [] },
       events: { pageInfo: { hasNextPage: false }, edges: [...w.credits.map((c) => ({ node: { createdAt: c.at, message: `r_orders credited this customer $${(c.cents / 100).toFixed(2)} USD in store credit.`, attributeToUser: false } })), ...w.events] } } }] } } };
-    if (server === 'Intercom') return { conversations: [{ id: '900', created_at: 100, state: 'closed', source: { subject: 'Hi', body: o.words ?? 'My card was used by an unauthorized person', author: { email: EMAIL } } }] };
+    if (server === 'Intercom' && !o.noMail) return { conversations: [{ id: '900', created_at: 100, state: 'closed', source: { subject: 'Hi', body: o.words ?? 'My card was used by an unauthorized person', author: { email: EMAIL } } }] };
     throw new Error('not here');
   };
   call.facts = async (es: string[]) => JSON.parse(sql(`select support_facts(array[${es.map(q).join(',')}])`));
-  let n = 0;
+  let n = 100;
+  const seenPlan = () => one<Case>('select * from support_cases order by created_at desc limit 1')!;
   const d: Deps = {
-    approvers: YES, config: async () => one<any>('select enabled, live, retry_missing from support_config')!, read: (e) => Reader.read(e, call),
+    config: async () => one<any>('select * from support_config')!, setConfig: async (p) => { sql(`update support_config set ${Object.entries(p).map(([k, v]) => `${k} = ${q(v)}`).join(', ')}`); }, read: (e) => Reader.read(e, call),
     store: {
       asked: async (e) => sql(`select count(*) from support_cases where email = ${q(e)}`) !== '0',
       open: async (c) => row<Case>(`insert into support_cases (channel, thread_ts, email, asked_by) values (${[c.channel, c.thread_ts, c.email, c.asked_by].map(q).join(',')}) on conflict do nothing returning *`),
       get: async (id) => one<Case>(`select * from support_cases where id = ${q(id)}`),
-      startReading: async (id) => row<Case>(`update support_cases set status = 'reading', attempts = attempts + 1 where id = ${q(id)} and status in ('new','reading') returning *`),
       set: async (id, p) => { sql(`update support_cases set ${Object.entries(p).map(([k, v]) => `${k} = ${q(v)}`).join(', ')} where id = ${q(id)}`); },
-      stuck: async () => { const c = one<Case>(`select * from support_cases where credit_state = 'adding' or reply_state = 'sending'`); return c ? [c] : []; },
+      fresh: async () => many(`status in ('new','reading')`),
+      halfway: async () => many(`credit_state in ('adding','unsure') or reply_state in ('sending','unsure') or (reply_state = 'queued' and credit_state = 'done')`),
+      waiting: async () => many(`status = 'open' and ((credit_state = 'proposed' and (settle_ts is not null or credit_ts is not null)) or (reply_state = 'proposed' and reply_ts is not null))`),
       rpc: async <T,>(name: string, a: Record<string, unknown>) => { const s = `${name}(${Object.entries(a).map(([k, v]) => `${k} => ${q(v)}`).join(', ')})`; return JSON.parse(sql(`select to_json(${s})`)) as T; },
     },
     shopify: {
@@ -66,16 +67,16 @@ function world(o: { payments?: string[]; words?: string; note?: string } = {}) {
       },
     },
     slack: {
-      post: async (_c, _t, text, blocks) => { const ts = String(++n); w.posts.push(text); if (blocks) w.cards.set(ts, JSON.stringify(blocks)); return ts; },
-      update: async (_c, ts, _x, blocks) => { w.cards.set(ts, JSON.stringify(blocks)); },
-      only: async (_c, _t, _u, text) => { w.only.push(text); }, form: async () => { w.forms++; },
+      check: async () => ({}), questions: async (_c, after) => w.asks.filter((m) => Number(m.ts) > Number(after)),
+      marks: async () => Object.fromEntries(Array.from(w.msgs).map(([ts, m]) => [ts, { by: m.by, edited: m.edited }])),
+      post: async (_c, _t, text, blocks) => { const ts = String(++n); w.posts.push(text); w.msgs.set(ts, { text, all: JSON.stringify(blocks ?? text), by: [], edited: false }); return ts; },
+      update: async (_c, ts, text, blocks) => { Object.assign(w.msgs.get(ts)!, { text, all: JSON.stringify(blocks) }); },
     },
   };
-  const now = (id: string) => one<Case>(`select * from support_cases where id = ${q(id)}`)!;
-  const card = (id: string) => w.cards.get(now(id).card_ts!)!;
-  const go = async (id: string, action: string, user = 'UBEN', version = now(id).version) => press(d, { action, value: `${id}:${version}`, user, channel: 'C1', trigger: 't' });
-  const start = async (ts = '1.1') => { const id = await receive(d, { channel: 'C1', ts, user: 'UBEN', text: `<mailto:${EMAIL}|${EMAIL}> VIP but no credit?` }); if (id) await answer(d, id); return id!; };
-  return { w, d, now, card, go, start };
+  const now = seenPlan, run = () => hourly(d), msg = (k: 'settle_ts' | 'credit_ts' | 'reply_ts') => w.msgs.get(now()[k] ?? '')?.all ?? '';
+  const tick = (k: 'settle_ts' | 'credit_ts' | 'reply_ts', user = 'UBEN') => { w.msgs.get(now()[k]!)!.by.push(user); };
+  const ask = async (ts = '2.1', text = `<mailto:${EMAIL}|${EMAIL}> VIP but no credit?`) => { w.asks.push({ ts, user: 'USTAFF', text }); await run(); };
+  return { w, d, now, run, msg, tick, ask };
 }
 const inv = () => sql(`select string_agg(allocation_status, ',' order by stripe_invoice_id) from stripe_credit_invoices`);
 const test = async (name: string, f: () => Promise<void>) => { await f(); console.log('ok  ' + name); };
@@ -85,78 +86,82 @@ const test = async (name: string, f: () => Promise<void>) => { await f(); consol
     assert.equal(question('<mailto:ann@x.com|ann@x.com> <@U1> VIP since 2024, not added to shopify credt?'), 'ann@x.com');
     assert.equal(question('a@x.com where is this order, stuck?'), null); assert.equal(question('a@x.com b@x.com vip credit'), null); assert.equal(question('vip credit someone@storyboards.io'), null);
   });
-  await test('requests not signed by Slack are dropped', async () => {
-    const at = String(Math.floor(Date.now() / 1000)), sig = (b: string, t = at) => 'v0=' + createHmac('sha256', 's').update(`v0:${t}:${b}`).digest('hex');
-    const h = (s: string, t = at) => new Headers({ 'X-Slack-Signature': s, 'X-Slack-Request-Timestamp': t });
-    assert(fromSlack('a', h(sig('a')), 's')); assert(!fromSlack('b', h(sig('a')), 's')); assert(!fromSlack('a', h(sig('a')), undefined)); assert(!fromSlack('a', h(sig('a', '1000'), '1000'), 's')); assert(!fromSlack('a', h('v0=1'), 's'));
+  await test('off reads nothing and posts nothing', async () => { const t = world(); sql('update support_config set enabled = false'); await t.ask(); assert.equal(sql('select count(*) from support_cases'), '0'); assert.equal(t.w.posts.length, 0); });
+  await test('the first run after switching on skips old questions', async () => { const t = world(); sql('update support_config set seen_ts = null'); await t.ask(); assert.equal(sql('select count(*) from support_cases'), '0'); });
+  await test('two runs at once: the second does nothing', async () => { const t = world(); sql('update support_config set run_at = now()'); await t.ask(); assert.equal(t.w.posts.length, 0); });
+  await test('findings, credit and email are separate messages, once, with nothing private', async () => {
+    const t = world(); await t.ask(); await t.run(); const all = Array.from(t.w.msgs.values()).map((m) => m.text + m.all).join();
+    assert.equal(t.w.posts.length, 3); assert(/What I found/.test(t.w.posts[0])); assert(!/13492|1 Test St|<!channel>/.test(all), 'private details or a ping leaked');
+    assert(/React with ✅ to approve the \$59\.98/.test(t.msg('credit_ts'))); assert(/credit, not|not authorised/.test(t.msg('credit_ts'))); assert(/approve this email/.test(t.msg('reply_ts'))); assert.equal(t.w.creditCalls, 0);
   });
-  await test('no doubts means the approve button shows at once', async () => { const t = world({ words: 'Where is my credit?' }), id = await t.start(); assert(/"support_credit"/.test(t.card(id)) && !/support_settle/.test(t.card(id))); });
-  await test('off means nothing happens', async () => { const t = world(); sql('update support_config set enabled = false'); assert.equal(await t.start(), null); });
-  await test('findings first, doubts block the button, and only approvers can press', async () => {
-    const t = world(), id = await t.start(); assert(id); assert.equal(await receive(t.d, { channel: 'C1', ts: '1.1', user: 'U', text: `${EMAIL} vip` }), null);
-    const all = [...Array.from(t.w.cards.values()), ...t.w.posts].join(); assert(/What I found/.test(t.w.posts[0])); assert(!/13492|1 Test St|<!channel>/.test(all), 'private details or a ping leaked');
-    assert(/support_settle/.test(t.card(id)) && !/"support_credit"/.test(t.card(id)) && !/"support_reply"/.test(t.card(id)));
-    await t.go(id, 'support_credit'); assert.equal(t.w.creditCalls, 0); assert(/settled/.test(t.w.only.at(-1)!));
-    await t.go(id, 'support_settle', 'USTRANGER'); assert(/Only/.test(t.w.only.at(-1)!)); assert.equal(t.now(id).settled_by, null);
-    await t.go(id, 'support_settle', 'UCARA'); assert.equal(t.now(id).settled_by, 'UCARA'); assert(/"support_credit"/.test(t.card(id)));
-    await t.go(id, 'support_credit', 'USTRANGER'); assert.equal(t.w.creditCalls, 0);
+  await test('only a named approver counts, and only on the right message', async () => {
+    const t = world(); await t.ask(); t.tick('credit_ts', 'USTRANGER'); t.w.msgs.get('101')!.by.push('UBEN'); await t.run(); assert.equal(t.w.creditCalls, 0); assert.equal(t.now().credit_state, 'proposed');
+    assert.throws(() => sql(`update support_cases set credit_by = 'USTRANGER'`), 'the database refuses it too');
   });
-  const settled = async (o = {}) => { const t = world(o), id = await t.start(); await t.go(id, 'support_settle'); return { ...t, id }; };
   await test('credit goes in once, then the approved email, and the thread says who approved', async () => {
-    const t = await settled(); await t.go(t.id, 'support_reply', 'UANN'); assert.equal(t.now(t.id).reply_state, 'queued'); assert.equal(t.w.sent.length, 0);
-    const v = t.now(t.id).version; await Promise.all([t.go(t.id, 'support_credit', 'UBEN', v), t.go(t.id, 'support_credit', 'UCARA', v), t.go(t.id, 'support_credit', 'UBEN', v)]); await t.go(t.id, 'support_credit', 'UBEN', v);
-    assert.equal(t.w.creditCalls, 1); assert.deepEqual(t.w.credits.map((c) => c.cents), [5998]); assert.equal(t.w.sent.length, 1); assert(/added \$59\.98/.test(t.w.sent[0]));
-    assert.equal(t.now(t.id).reply_state, 'sent'); assert(t.w.posts.some((p) => /Done: \$59\.98.*Approved by <@U(BEN|CARA)>/.test(p))); assert(t.w.posts.some((p) => /email to ann@example.com was sent.*<@UANN>/.test(p)));
-    assert.equal(inv(), 'skipped,skipped', 'the automatic retry must not credit these again'); assert(Number(sql('select count(*) from support_case_events')) >= 6);
-    assert.throws(() => sql(`delete from support_case_events`)); assert.throws(() => sql(`update support_case_events set actor = 'x'`));
-    const again = await t.start('2.2'); assert.equal(t.now(again).credit_state, 'none', 'a second question must not offer it again');
+    const t = world(); await t.ask(); t.tick('reply_ts', 'UANN'); await t.run(); assert.equal(t.now().reply_state, 'queued'); assert.equal(t.w.sent.length, 0);
+    t.tick('credit_ts', 'USTRANGER'); t.tick('credit_ts', 'UBEN'); t.tick('credit_ts', 'UCARA'); await t.run(); await t.run(); await t.run();
+    assert.equal(t.w.creditCalls, 1); assert.deepEqual(t.w.credits.map((c) => c.cents), [5998]); assert.equal(t.w.sent.length, 1); assert(/added \$59\.98/.test(t.w.sent[0])); assert.equal(t.now().reply_state, 'sent');
+    assert(t.w.posts.some((p) => /Done: \$59\.98.*Approved by <@UBEN>/.test(p))); assert(t.w.posts.some((p) => /email to ann@example.com was sent.*<@UANN>/.test(p)));
+    assert.equal(inv(), 'skipped,skipped', 'the automatic retry must not credit these again'); assert.throws(() => sql('delete from support_case_events'));
+    await t.ask('3.1'); assert.equal(t.now().credit_state, 'none', 'a second question must not offer it again');
   });
-  await test('credit added by hand in between stops the approval', async () => {
-    const t = await settled(); t.w.events.push({ node: { createdAt: new Date().toISOString(), message: 'Sam Staff credited this customer $60.00 USD in store credit.', attributeToUser: true } });
-    await t.go(t.id, 'support_credit'); assert.equal(t.w.creditCalls, 0); assert(/Something changed/.test(t.w.posts.at(-1)!)); assert.equal(t.now(t.id).credit_state, 'none');
+  await test('an identity doubt is settled first, with its own check mark', async () => {
+    const t = world();
+    sql(`insert into paypal_subscription_ledger (raw_payload, paypal_transaction_id, transaction_event_code, payer_email, custom_field_email, gross_cents, currency, status, initiated_at, pt_date, credit_status) values ('{}', 'T1', 'T0002', '${EMAIL}', 'other@example.com', 2999, 'USD', 'S', '2026-08-02', '2026-08-02', 'pending')`);
+    await t.ask(); assert(t.now().settle_ts && !t.now().credit_ts && !t.now().reply_ts, JSON.stringify(t.now().plan!.doubts)); assert(/before any credit/.test(t.msg('settle_ts')));
+    t.tick('settle_ts', 'USTRANGER'); await t.run(); assert.equal(t.now().settled_by, null); t.tick('settle_ts', 'UCARA'); await t.run(); assert.equal(t.now().settled_by, 'UCARA'); assert(t.now().credit_ts && t.now().reply_ts); assert.equal(t.w.creditCalls, 0);
+    t.tick('credit_ts'); await t.run(); assert.equal(t.w.creditCalls, 1); sql('truncate paypal_subscription_ledger');
+  });
+  await test('credit added by hand in between stops the approval, and the old check mark is dead', async () => {
+    const t = world(); await t.ask(); const old = t.now().credit_ts!; t.tick('credit_ts'); t.w.events.push({ node: { createdAt: new Date().toISOString(), message: 'Sam Staff credited this customer $60.00 USD in store credit.', attributeToUser: true } });
+    await t.run(); await t.run(); assert.equal(t.w.creditCalls, 0); assert(/Something changed/.test(t.w.posts.at(-1)!)); assert.equal(t.now().credit_state, 'none'); assert(/Replaced/.test(t.w.msgs.get(old)!.all));
+  });
+  await test('a message edited after posting needs a new check mark', async () => {
+    const t = world(); await t.ask(); const old = t.now().credit_ts!; t.tick('credit_ts'); t.w.msgs.get(old)!.edited = true; await t.run(); assert.equal(t.w.creditCalls, 0); assert.notEqual(t.now().credit_ts, old); await t.run(); assert.equal(t.w.creditCalls, 0); t.tick('credit_ts'); await t.run(); assert.equal(t.w.creditCalls, 1);
   });
   await test('Shopify refusing changes nothing and sends no email', async () => {
-    const t = await settled(); t.w.creditDoes = 'refuse'; await t.go(t.id, 'support_reply'); await t.go(t.id, 'support_credit');
-    assert.equal(t.now(t.id).credit_state, 'refused'); assert.equal(t.now(t.id).reply_state, 'proposed'); assert.equal(t.w.sent.length, 0); assert.equal(inv(), 'failed,failed'); assert(/did not add/.test(t.w.posts.at(-1)!));
+    const t = world(); await t.ask(); t.w.creditDoes = 'refuse'; t.tick('reply_ts'); t.tick('credit_ts'); await t.run(); await t.run();
+    assert.equal(t.w.creditCalls, 1); assert.equal(t.now().credit_state, 'refused'); assert.equal(t.w.sent.length, 0); assert.equal(inv(), 'failed,failed'); assert(/did not add/.test(t.w.posts.at(-1)!));
   });
   await test('a lost answer is looked up, never repeated', async () => {
-    const t = await settled(); t.w.creditDoes = 'lost'; await t.go(t.id, 'support_credit'); assert.equal(t.w.creditCalls, 1); assert.equal(t.now(t.id).credit_state, 'done');
-    const u = await settled(); u.w.creditDoes = 'late'; await u.go(u.id, 'support_reply'); await u.go(u.id, 'support_credit'); assert.equal(u.now(u.id).credit_state, 'unsure'); assert.equal(u.w.sent.length, 0);
-    await u.go(u.id, 'support_credit'); await u.go(u.id, 'support_again'); assert.equal(u.w.creditCalls, 1);
-    const other = await u.start('3.3'); assert.equal(u.now(other).credit_state, 'none'); assert(/not confirmed yet/.test(Array.from(u.w.cards.values()).join()) && !u.now(other).plan!.reply, 'another thread must wait'); u.w.creditDoes = 'ok';
-    u.w.credits.push({ id: 'tx9', cents: 5998, at: new Date().toISOString() }); await u.go(u.id, 'support_look'); assert.equal(u.now(u.id).credit_state, 'done'); assert.equal(u.w.sent.length, 1);
-    const x = await settled(); x.w.creditDoes = 'late'; await x.go(x.id, 'support_credit'); sql(`update support_cases set credit_at = now() - interval '11 minutes'`); await x.go(x.id, 'support_look'); assert.equal(x.now(x.id).credit_state, 'refused'); assert.equal(inv(), 'failed,failed');
+    const t = world(); await t.ask(); t.w.creditDoes = 'lost'; t.tick('credit_ts'); await t.run(); assert.equal(t.w.creditCalls, 1); assert.equal(t.now().credit_state, 'done');
+    const u = world(); await u.ask(); u.w.creditDoes = 'late'; u.tick('reply_ts'); u.tick('credit_ts'); await u.run(); assert.equal(u.now().credit_state, 'unsure'); assert.equal(u.w.sent.length, 0); const said = u.w.posts.length;
+    await u.run(); await u.run(); assert.equal(u.w.creditCalls, 1); assert.equal(u.w.posts.length, said, 'it must not repeat itself');
+    u.w.credits.push({ id: 'tx9', cents: 5998, at: new Date().toISOString() }); await u.run(); assert.equal(u.now().credit_state, 'done'); assert.equal(u.w.sent.length, 1);
+    const x = world(); await x.ask(); x.w.creditDoes = 'late'; x.tick('credit_ts'); await x.run(); sql(`update support_cases set credit_at = now() - interval '11 minutes'`); await x.run(); assert.equal(x.now().credit_state, 'proposed'); assert.equal(inv(), 'failed,failed'); await x.run(); assert.equal(x.w.creditCalls, 1, 'a fresh check mark is needed');
   });
-  await test('two threads for one customer: the database lets only one through', async () => {
-    const t = world(), a = await t.start('5.1'), b = await t.start('5.2'), claim = (id: string) => sql(`select support_claim_credit('${id}', 1, 'UBEN', now())`);
-    assert.equal(claim(a), 'unsettled'); for (const id of [a, b]) await t.go(id, 'support_settle');
-    assert.equal(sql(`select support_claim_credit('${a}', 1, 'UBEN', now() - interval '5 minutes')`), 'changed'); assert.equal(claim(a), 'ok'); assert.equal(claim(a), 'taken'); assert.equal(claim(b), 'other_case');
+  await test('two threads for one customer: only one credit', async () => {
+    const t = world(); t.w.asks.push({ ts: '2.1', user: 'U', text: `${EMAIL} vip credit?` }, { ts: '2.2', user: 'U', text: `${EMAIL} vip credit??` }); await t.run();
+    for (const c of many('true')) t.w.msgs.get(c.credit_ts!)!.by.push('UBEN'); await t.run(); await t.run(); assert.equal(t.w.creditCalls, 1);
   });
   await test('the site\'s own credit job wins when it is already running', async () => {
-    const t = await settled(); sql(`update stripe_credit_invoices set allocation_status = 'processing' where stripe_invoice_id = 'in_0'`); await t.go(t.id, 'support_credit'); assert.equal(t.w.creditCalls, 0); assert.equal(inv(), 'processing,failed');
+    const t = world(); await t.ask(); t.tick('credit_ts'); sql(`update stripe_credit_invoices set allocation_status = 'processing' where stripe_invoice_id = 'in_0'`); await t.run(); assert.equal(t.w.creditCalls, 0); assert.equal(inv(), 'processing,failed');
   });
   await test('a server that stops half way is only read, not repeated', async () => {
-    const t = await settled(); sql(`update support_cases set credit_state = 'adding', credit_at = now(), credit_by = 'UBEN', covered = '{"stripe":[],"paypal":[]}'`); await sweep(t.d); assert.equal(t.w.creditCalls, 0); assert.equal(t.now(t.id).credit_state, 'unsure');
+    const t = world(); await t.ask(); sql(`update support_cases set credit_state = 'adding', credit_at = now(), credit_by = 'UBEN', covered = '{"stripe":[],"paypal":[]}'`); await t.run(); assert.equal(t.w.creditCalls, 0); assert.equal(t.now().credit_state, 'unsure');
   });
-  await test('a new customer message or a changed email needs a new approval', async () => {
-    const t = await settled(); await t.go(t.id, 'support_reply'); t.w.talk.customerWroteAt = 200; await t.go(t.id, 'support_credit'); assert.equal(t.w.sent.length, 0); assert(/written again/.test(t.w.posts.at(-1)!)); assert.equal(t.now(t.id).reply_state, 'proposed'); assert.equal(t.now(t.id).credit_state, 'done');
-    const v = t.now(t.id).version; assert.equal(await saveEdit(t.d, { meta: `${t.id}:${v}`, text: 'x', user: 'USTRANGER' }), 'You cannot change this email.');
-    assert.equal(await saveEdit(t.d, { meta: `${t.id}:${v}`, text: 'Hi Ann, all sorted & done.', user: 'UANN' }), null); await t.go(t.id, 'support_reply', 'UANN', v); assert.equal(t.w.sent.length, 0, 'the old button must not send the new text');
-    await t.go(t.id, 'support_reply', 'UANN'); assert.deepEqual(t.w.sent, ['Hi Ann, all sorted & done.']); assert.equal(t.now(t.id).reply_state, 'sent');
-    const u = await settled(); u.w.mailDoes = 'lost'; await u.go(u.id, 'support_credit'); await u.go(u.id, 'support_reply'); await u.go(u.id, 'support_reply'); assert.equal(u.w.sent.length, 1); assert.equal(u.now(u.id).reply_state, 'unsure');
+  await test('a new customer message needs a new approval', async () => {
+    const t = world(); await t.ask(); t.tick('reply_ts'); t.tick('credit_ts'); t.w.talk.customerWroteAt = 200; await t.run(); await t.run(); assert.equal(t.w.sent.length, 0); assert.equal(t.now().credit_state, 'done'); assert.equal(t.now().reply_state, 'proposed'); assert(t.w.posts.some((p) => /written again/.test(p)));
+    t.tick('reply_ts'); await t.run(); assert.equal(t.w.sent.length, 1); assert.equal(t.now().reply_state, 'sent');
+    const u = world(); await u.ask(); u.w.mailDoes = 'lost'; u.tick('reply_ts'); u.tick('credit_ts'); await u.run(); await u.run(); assert.equal(u.w.sent.length, 1); assert.equal(u.now().reply_state, 'unsure');
   });
-  await test('practice mode changes nothing', async () => { const t = await settled(); sql('update support_config set live = false'); await t.go(t.id, 'support_credit'); await t.go(t.id, 'support_reply'); assert.equal(t.w.creditCalls + t.w.sent.length, 0); assert.equal(t.now(t.id).credit_state, 'proposed'); });
-  await test('no Shopify account means no button', async () => { const t = world(); t.w.hasShopify = false; const id = await t.start(); assert(/cannot be approved/.test(t.card(id)) && !/"support_credit"/.test(t.card(id))); await t.go(id, 'support_credit'); assert.equal(t.w.creditCalls, 0); });
+  await test('without Intercom the email is sent by hand, and what they wrote can be put on the case', async () => {
+    const t = world({ noMail: true }); await t.ask(); assert(/by hand from Intercom/.test(t.msg('reply_ts'))); assert(/could not read their emails/.test(t.msg('credit_ts')));
+    t.tick('reply_ts'); t.tick('credit_ts'); await t.run(); assert.equal(t.w.creditCalls, 1); assert.equal(t.w.sent.length, 0); assert(/can go out by hand now/.test(t.w.posts.at(-1)!));
+    const u = world({ noMail: true }); sql(`insert into support_cases (channel, thread_ts, email, asked_by, seen) values ('C1', '1.5', '${EMAIL}', 'U', '{"conversations":[{"id":"900","email":"${EMAIL}","date":"2026-12-23T00:00:00Z","state":"closed","text":"My card was used by an unauthorized person"}]}')`); await u.run();
+    assert(/not authorised/.test(u.msg('credit_ts')) && !/could not read their emails/.test(u.msg('credit_ts'))); assert(/telling us/.test(u.now().plan!.reply)); assert(/by hand/.test(u.msg('reply_ts')));
+  });
+  await test('practice mode changes nothing', async () => { const t = world(); sql('update support_config set live = false'); await t.ask(); assert(/Practice run/.test(t.msg('credit_ts'))); t.tick('credit_ts'); t.tick('reply_ts'); await t.run(); assert.equal(t.w.creditCalls + t.w.sent.length, 0); assert.equal(t.now().credit_state, 'proposed'); });
+  await test('no Shopify account means nothing to approve', async () => { const t = world(); t.w.hasShopify = false; await t.ask(); assert.equal(t.now().credit_ts, null); assert(Array.from(t.w.msgs.values()).some((m) => /No credit can be approved/.test(m.all))); });
   await test('an old balance that never moved is added to the later payments', async () => {
     const t = world({ payments: ['2025-12-17', '2026-01-17', '2026-02-17', '2026-03-17', '2026-04-17', '2026-05-17'] });
-    sql(`insert into support_old_balances values ('${EMAIL}', 90.96, 'active', 'no_customer', '2026-03-22', '2026-03-10', '[{"bal":120.95,"at":"2026-03-18T08:00:00Z","ok":false}]')`);
-    const id = await t.start(), p = t.now(id).plan!; assert.equal(p.cents, 12095 + 2 * 2999); assert(/Old balance on Mar 18/.test(p.lines[0].text)); assert(p.doubts.some((x) => /not authorised/.test(x))); assert(!p.doubts.some((x) => /Voucherify/.test(x)));
-    sql(`update support_old_balances set st = 'success'`); const u = await t.start('4.4'); assert.notEqual(t.now(u).plan!.cents, p.cents);
+    sql(`insert into support_old_balances values ('${EMAIL}', 120.95, 'active', 'no_customer', '2026-03-18', '2026-03-18')`);
+    await t.ask(); const p = t.now().plan!; assert.equal(p.cents, 12095 + 2 * 2999); assert(/Old balance on Mar 18/.test(p.lines[0].text)); assert.deepEqual(p.doubts, []); assert.equal(p.asks.length, 2);
   });
   await test('a missed customer who now has an account becomes one case, only when that is switched on', async () => {
-    const t = world(), found = async () => [{ email: EMAIL }]; sql('update support_config set retry_missing = false'); assert.equal(await openMissed(t.d, 'C1', found), 0);
-    sql('update support_config set retry_missing = true'); assert.equal(await openMissed(t.d, 'C1', found), 1); assert.equal(await openMissed(t.d, 'C1', found), 0); assert.equal(t.w.creditCalls, 0); assert.equal(sql('select credit_state from support_cases'), 'proposed');
-    sql('update support_config set retry_missing = false');
+    const t = world(), found = async () => [{ email: EMAIL }]; assert.equal(await openMissed(t.d, found), 0);
+    sql('update support_config set retry_missing = true'); assert.equal(await openMissed(t.d, found), 1); assert.equal(await openMissed(t.d, found), 0); assert.equal(t.w.creditCalls, 0);
   });
   console.log('all passed');
 })().catch((e) => { console.error(e); process.exit(1); });

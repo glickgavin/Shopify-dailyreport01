@@ -101,8 +101,8 @@
       "schedule": "7,17,27,37,47,57 * * * *"
     },
     {
-      "path": "/api/cron/support-sweep",
-      "schedule": "*/5 * * * *"
+      "path": "/api/cron/support-hourly",
+      "schedule": "45 * * * *"
     }
   ]
 }

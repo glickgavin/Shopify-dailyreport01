@@ -2,16 +2,14 @@ import { WebClient } from '@slack/web-api';
 import { supabaseAdmin } from '@/lib/supabase';
 import { stripe } from '@/lib/stripe';
 import { shopifyOnce, ShopifyOnceError } from '@/lib/shopify';
-import type { Case, Deps, Outcome, Talk } from './types';
+import type { Case, Deps, Mark, Outcome, Talk } from './types';
 import { esc } from './card';
 
 const Reader = require('./read.js');
 const db = supabaseAdmin as any;
 const SHOPIFY = '2026-10';
-const list = (v: string | undefined) => (v ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+const daysAgo = (n: number) => new Date(Date.now() - n * 86_400_000).toISOString();
 const must = <T>(r: { data: T; error: { message: string } | null }): T => { if (r.error) throw new Error(r.error.message); return r.data; };
-
-export const channels = () => list(process.env.SUPPORT_SLACK_CHANNELS);
 
 // ── reading ──────────────────────────────────────────────────────────────────
 // The same reader as the private page, answered here by the site's own keys. Reads only.
@@ -59,21 +57,17 @@ const HISTORY = `query($id: ID!) { customer(id: $id) { storeCreditAccounts(first
 export function realDeps(): Deps {
   const slack = new WebClient(process.env.SLACK_BOT_TOKEN, { retryConfig: { retries: 2 } });
   return {
-    approvers: list(process.env.SUPPORT_APPROVERS),
-    config: async () => must<any>(await db.from('support_config').select('enabled, live, retry_missing').eq('id', 1).single()),
+    config: async () => must<any>(await db.from('support_config').select('enabled, live, retry_missing, channels, approvers, seen_ts').eq('id', 1).single()),
+    setConfig: async (patch) => { must(await db.from('support_config').update(patch).eq('id', 1)); },
     read: (email) => Reader.read(email, call),
     store: {
       open: async (c) => { const r = await db.from('support_cases').insert(c).select('*').single(); if (r.error?.code === '23505') return null; return must<Case>(r); },
       get: async (id) => (/^[0-9a-f-]{36}$/.test(id) ? must<Case | null>(await db.from('support_cases').select('*').eq('id', id).maybeSingle()) : null),
-      startReading: async (id) => {
-        const c = must<Case | null>(await db.from('support_cases').select('*').eq('id', id).maybeSingle());
-        if (!c || !['new', 'reading'].includes(c.status)) return null;
-        return must<Case | null>(await db.from('support_cases').update({ status: 'reading', attempts: c.attempts + 1, updated_at: new Date().toISOString() }).eq('id', id).eq('attempts', c.attempts).in('status', ['new', 'reading']).select('*').maybeSingle());
-      },
-      set: async (id, patch) => { must(await db.from('support_cases').update(patch).eq('id', id)); },
+      set: async (id, patch) => { must(await db.from('support_cases').update({ ...patch, updated_at: new Date().toISOString() }).eq('id', id)); },
       asked: async (email) => (must<any[]>(await db.from('support_cases').select('id').eq('email', email).limit(1))).length > 0,
-      stuck: async () => must<Case[]>(await db.from('support_cases').select('*').or('status.in.(new,reading),credit_state.eq.adding,reply_state.eq.sending,and(reply_state.eq.queued,credit_state.eq.done)')
-        .lt('updated_at', new Date(Date.now() - 5 * 60_000).toISOString()).limit(5)),
+      fresh: async () => must<Case[]>(await db.from('support_cases').select('*').in('status', ['new', 'reading']).order('created_at').limit(10)),
+      halfway: async () => must<Case[]>(await db.from('support_cases').select('*').or('credit_state.in.(adding,unsure),reply_state.in.(sending,unsure),and(reply_state.eq.queued,credit_state.eq.done)').gt('updated_at', daysAgo(14)).limit(10)),
+      waiting: async () => must<Case[]>(await db.from('support_cases').select('*').eq('status', 'open').or('and(credit_state.eq.proposed,settle_ts.not.is.null),and(credit_state.eq.proposed,credit_ts.not.is.null),and(reply_state.eq.proposed,reply_ts.not.is.null)').gt('created_at', daysAgo(30)).order('created_at').limit(40)),
       rpc: async (name, args) => must<any>(await db.rpc(name, args)),
     },
     shopify: {
@@ -111,10 +105,34 @@ export function realDeps(): Deps {
       },
     },
     slack: {
+      // The names of what the app may do, and whether it is in each channel. Never the key.
+      check: async (channels) => {
+        const a: any = await slack.auth.test(), can: string[] = a.response_metadata?.scopes ?? [], inside: Record<string, unknown> = {};
+        for (const c of channels) try { inside[c] = (await slack.conversations.info({ channel: c })).channel?.is_member ?? false; } catch (e) { inside[c] = String((e as any).data?.error ?? 'could not look'); }
+        return { at: new Date().toISOString(), bot: a.user, may: can, inside };
+      },
+      questions: async (channel, after) => {
+        const out: any[] = [];
+        let cursor: string | undefined;
+        do {
+          const r = await slack.conversations.history({ channel, oldest: after, limit: 200, cursor });
+          out.push(...(r.messages ?? []));
+          cursor = r.response_metadata?.next_cursor || undefined;
+        } while (cursor && out.length < 2000);
+        return out.filter((m) => !m.subtype && !m.bot_id && m.user && (!m.thread_ts || m.thread_ts === m.ts)).map((m) => ({ ts: m.ts, user: m.user, text: m.text ?? '' })).sort((a, b) => Number(a.ts) - Number(b.ts));
+      },
+      marks: async (channel, thread_ts) => {
+        const me = (await slack.auth.test()).user_id, out: Record<string, Mark> = {};
+        let cursor: string | undefined;
+        do {
+          const r = await slack.conversations.replies({ channel, ts: thread_ts, limit: 200, cursor });
+          for (const m of (r.messages ?? []) as any[]) if (m.user === me) out[m.ts] = { edited: !!m.edited, by: m.reactions?.find((x: any) => x.name === 'white_check_mark')?.users ?? [] };
+          cursor = r.response_metadata?.next_cursor || undefined;
+        } while (cursor);
+        return out;
+      },
       post: async (channel, thread_ts, text, blocks) => (await slack.chat.postMessage({ channel, ...(thread_ts ? { thread_ts } : {}), text, ...(blocks ? { blocks: blocks as any } : {}), unfurl_links: false })).ts!,
       update: async (channel, ts, text, blocks) => { await slack.chat.update({ channel, ts, text, blocks: blocks as any }); },
-      only: async (channel, thread_ts, user, text) => { await slack.chat.postEphemeral({ channel, thread_ts, user, text }); },
-      form: async (trigger_id, view) => { await slack.views.open({ trigger_id, view: view as any }); },
     },
   };
 }
