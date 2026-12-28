@@ -110,7 +110,7 @@ export function realDeps(): Deps {
       check: async (channels) => {
         const a: any = await slack.auth.test(), can: string[] = a.response_metadata?.scopes ?? [], inside: Record<string, unknown> = {};
         for (const c of channels) try { inside[c] = (await slack.conversations.info({ channel: c })).channel?.is_member ?? false; } catch (e) { inside[c] = String((e as any).data?.error ?? 'could not look'); }
-        return { at: new Date().toISOString(), bot: a.user, may: can, inside };
+        return { at: new Date().toISOString(), bot: a.user, bot_id: a.user_id, may: can, inside };
       },
       questions: async (channel, after) => {
         const out: any[] = [];
