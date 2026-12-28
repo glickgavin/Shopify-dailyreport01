@@ -88,3 +88,34 @@ export async function shopifyGraphQL<T = unknown>(
 
   throw new Error(`Shopify request failed after ${maxAttempts} attempts`);
 }
+
+/**
+ * One attempt, never retried: for calls that move money. shopifyGraphQL above
+ * retries on a server error, which could repeat a credit that did go through.
+ * `sure` on the error says whether Shopify certainly did not act on it.
+ */
+export class ShopifyOnceError extends Error {
+  constructor(message: string, readonly sure: boolean) { super(message); }
+}
+export async function shopifyOnce<T = unknown>(query: string, variables: Record<string, unknown>, apiVersion = version): Promise<T> {
+  let token: string;
+  try { token = await getToken(); } catch (e) { throw new ShopifyOnceError((e as Error).message, true); }
+  let res: Response;
+  try {
+    res = await fetch(`https://${domain}/admin/api/${apiVersion}/graphql.json`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Shopify-Access-Token': token },
+      body: JSON.stringify({ query, variables }),
+      signal: AbortSignal.timeout(25_000),
+    });
+  } catch (e) { throw new ShopifyOnceError(`no answer: ${(e as Error).message}`, false); }
+  if (res.status === 401) { cachedToken = null; tokenExpiresAt = 0; }
+  if (!res.ok) throw new ShopifyOnceError(`HTTP ${res.status}`, res.status >= 400 && res.status < 500 && res.status !== 408);
+  const json = await res.json().catch(() => null) as { data?: T; errors?: { message: string; extensions?: { code?: string } }[] } | null;
+  if (!json) throw new ShopifyOnceError('unreadable answer', false);
+  if (json.errors?.length) {
+    const refused = json.errors.every((e) => /^(THROTTLED|ACCESS_DENIED|MAX_COST_EXCEEDED|undefinedField|argumentLiteralsIncompatible)$/.test(e.extensions?.code ?? ''));
+    throw new ShopifyOnceError(json.errors.map((e) => e.message).join('; '), refused);
+  }
+  return json.data as T;
+}

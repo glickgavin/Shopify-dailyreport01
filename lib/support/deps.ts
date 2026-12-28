@@ -1,0 +1,120 @@
+import { WebClient } from '@slack/web-api';
+import { supabaseAdmin } from '@/lib/supabase';
+import { stripe } from '@/lib/stripe';
+import { shopifyOnce, ShopifyOnceError } from '@/lib/shopify';
+import type { Case, Deps, Outcome, Talk } from './types';
+import { esc } from './card';
+
+const Reader = require('./read.js');
+const db = supabaseAdmin as any;
+const SHOPIFY = '2026-10';
+const list = (v: string | undefined) => (v ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+const must = <T>(r: { data: T; error: { message: string } | null }): T => { if (r.error) throw new Error(r.error.message); return r.data; };
+
+export const channels = () => list(process.env.SUPPORT_SLACK_CHANNELS);
+
+// ── reading ──────────────────────────────────────────────────────────────────
+// The same reader as the private page, answered here by the site's own keys. Reads only.
+const STRIPE: Record<string, (p: any) => Promise<any>> = {
+  GetCustomers: (p) => stripe.customers.list(p),
+  GetCharges: (p) => stripe.charges.list(p),
+  GetChargesSearch: (p) => stripe.charges.search(p),
+  GetCustomersCustomer: ({ customer }) => stripe.customers.retrieve(customer),
+  GetSubscriptions: async (p) => {
+    const r = await stripe.subscriptions.list(p);
+    return { data: r.data.map((s: any) => ({ ...s, plan: s.plan ?? { amount: s.items?.data?.[0]?.price?.unit_amount } })) };
+  },
+};
+async function call(server: string, _tool: string, a: any): Promise<any> {
+  if (server === 'Stripe') return STRIPE[a.stripe_api_operation_id](a.parameters);
+  if (server === 'Shopify') return { data: await shopifyRead(a.query, a.variables) };
+  if (server === 'Intercom') return intercom('POST', '/conversations/search', { query: { field: 'source.author.email', operator: '=', value: a.source_author_email }, pagination: { per_page: a.per_page } });
+  throw new Error(`${server} is not read here`); // the old store's shipping mail is only in Gmail, so it is reported as unread
+}
+call.facts = async (emails: string[]) => must<any>(await db.rpc('support_facts', { p_emails: emails }));
+
+async function shopifyRead<T = any>(query: string, variables: Record<string, unknown>): Promise<T> {
+  for (let n = 1; ; n++) {
+    try { return await shopifyOnce<T>(query, variables, SHOPIFY); } catch (e) { if (n === 3) throw e; await new Promise((r) => setTimeout(r, 800 * n)); }
+  }
+}
+
+async function intercom(method: string, path: string, body?: unknown): Promise<any> {
+  const token = process.env.INTERCOM_ACCESS_TOKEN;
+  if (!token) throw Object.assign(new Error('Intercom is not set up'), { sure: true });
+  const res = await fetch(`https://api.intercom.io${path}`, {
+    method, headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json', 'Intercom-Version': '2.14' },
+    body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(20_000),
+  });
+  if (!res.ok) throw Object.assign(new Error(`Intercom HTTP ${res.status}`), { sure: res.status < 500 && res.status !== 408 });
+  return res.json();
+}
+
+// ── acting ───────────────────────────────────────────────────────────────────
+const CREDIT = `mutation($id: ID!, $input: StoreCreditAccountCreditInput!) { storeCreditAccountCredit(id: $id, creditInput: $input) {
+  storeCreditAccountTransaction { id } userErrors { message } } }`;
+const HISTORY = `query($id: ID!) { customer(id: $id) { storeCreditAccounts(first: 10) { edges { node {
+  transactions(first: 25, sortKey: CREATED_AT, reverse: true) { edges { node { createdAt amount { amount currencyCode } ... on StoreCreditAccountCreditTransaction { id } } } } } } } } }`;
+
+export function realDeps(): Deps {
+  const slack = new WebClient(process.env.SLACK_BOT_TOKEN, { retryConfig: { retries: 2 } });
+  return {
+    approvers: list(process.env.SUPPORT_APPROVERS),
+    config: async () => must<any>(await db.from('support_config').select('enabled, live, retry_missing').eq('id', 1).single()),
+    read: (email) => Reader.read(email, call),
+    store: {
+      open: async (c) => { const r = await db.from('support_cases').insert(c).select('*').single(); if (r.error?.code === '23505') return null; return must<Case>(r); },
+      get: async (id) => (/^[0-9a-f-]{36}$/.test(id) ? must<Case | null>(await db.from('support_cases').select('*').eq('id', id).maybeSingle()) : null),
+      startReading: async (id) => {
+        const c = must<Case | null>(await db.from('support_cases').select('*').eq('id', id).maybeSingle());
+        if (!c || !['new', 'reading'].includes(c.status)) return null;
+        return must<Case | null>(await db.from('support_cases').update({ status: 'reading', attempts: c.attempts + 1, updated_at: new Date().toISOString() }).eq('id', id).eq('attempts', c.attempts).in('status', ['new', 'reading']).select('*').maybeSingle());
+      },
+      set: async (id, patch) => { must(await db.from('support_cases').update(patch).eq('id', id)); },
+      asked: async (email) => (must<any[]>(await db.from('support_cases').select('id').eq('email', email).limit(1))).length > 0,
+      stuck: async () => must<Case[]>(await db.from('support_cases').select('*').or('status.in.(new,reading),credit_state.eq.adding,reply_state.eq.sending,and(reply_state.eq.queued,credit_state.eq.done)')
+        .lt('updated_at', new Date(Date.now() - 5 * 60_000).toISOString()).limit(5)),
+      rpc: async (name, args) => must<any>(await db.rpc(name, args)),
+    },
+    shopify: {
+      credit: async (customerId, cents): Promise<Outcome> => {
+        try {
+          const r = (await shopifyOnce<any>(CREDIT, { id: customerId, input: { creditAmount: { amount: (cents / 100).toFixed(2), currencyCode: 'USD' } } }, SHOPIFY)).storeCreditAccountCredit;
+          if (r?.userErrors?.length) return { state: 'refused', detail: r.userErrors.map((e: any) => e.message).join('; ') };
+          return r?.storeCreditAccountTransaction ? { state: 'done', ref: r.storeCreditAccountTransaction.id } : { state: 'unsure', detail: 'no transaction came back' };
+        } catch (e) { return { state: e instanceof ShopifyOnceError && e.sure ? 'refused' : 'unsure', detail: (e as Error).message }; }
+      },
+      creditsSince: async (customerId, since) => {
+        const r = await shopifyRead(HISTORY, { id: customerId });
+        if (!r.customer) throw new Error('customer not found');
+        return r.customer.storeCreditAccounts.edges.flatMap((a: any) => a.node.transactions.edges.map((e: any) => e.node))
+          .filter((n: any) => n.id && n.amount.currencyCode === 'USD' && new Date(n.createdAt).getTime() >= new Date(since).getTime() - 30_000)
+          .map((n: any) => ({ id: n.id, cents: Math.round(parseFloat(n.amount.amount) * 100), at: n.createdAt }));
+      },
+    },
+    mail: {
+      talk: async (id): Promise<Talk> => {
+        const c = await intercom('GET', `/conversations/${encodeURIComponent(id)}?display_as=plaintext`), a = c.source?.author ?? {};
+        const parts: any[] = c.conversation_parts?.conversation_parts ?? [];
+        return {
+          id: String(c.id), email: a.email ?? '', shopifyId: String((c.contacts?.contacts ?? []).find((x: any) => x.id === a.id)?.external_id ?? ''),
+          customerWroteAt: Math.max(c.statistics?.last_contact_reply_at ?? 0, c.created_at ?? 0, ...parts.filter((p) => ['user', 'lead', 'contact'].includes(p.author?.type)).map((p) => p.created_at)),
+          replies: parts.filter((p) => p.author?.type === 'admin' && p.part_type === 'comment').map((p) => ({ id: String(p.id), at: p.created_at, text: p.body ?? '' })),
+        };
+      },
+      reply: async (id, text): Promise<Outcome> => {
+        const html = text.trim().split(/\n{2,}/).map((p) => `<p>${esc(p).replace(/\n/g, '<br>')}</p>`).join('');
+        try {
+          await intercom('POST', `/conversations/${encodeURIComponent(id)}/reply`, { message_type: 'comment', type: 'admin', admin_id: process.env.INTERCOM_ADMIN_ID, body: html });
+          return { state: 'done', ref: '' };
+        } catch (e) { return { state: (e as any).sure ? 'refused' : 'unsure', detail: (e as Error).message }; }
+      },
+    },
+    slack: {
+      post: async (channel, thread_ts, text, blocks) => (await slack.chat.postMessage({ channel, ...(thread_ts ? { thread_ts } : {}), text, ...(blocks ? { blocks: blocks as any } : {}), unfurl_links: false })).ts!,
+      update: async (channel, ts, text, blocks) => { await slack.chat.update({ channel, ts, text, blocks: blocks as any }); },
+      only: async (channel, thread_ts, user, text) => { await slack.chat.postEphemeral({ channel, thread_ts, user, text }); },
+      form: async (trigger_id, view) => { await slack.views.open({ trigger_id, view: view as any }); },
+    },
+  };
+}
