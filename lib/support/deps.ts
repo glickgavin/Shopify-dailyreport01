@@ -109,7 +109,10 @@ export function realDeps(): Deps {
       // The names of what the app may do, and whether it is in each channel. Never the key.
       check: async (channels) => {
         const a: any = await slack.auth.test(), can: string[] = a.response_metadata?.scopes ?? [], inside: Record<string, unknown> = {};
-        for (const c of channels) try { inside[c] = (await slack.conversations.info({ channel: c })).channel?.is_member ?? false; } catch (e) { inside[c] = String((e as any).data?.error ?? 'could not look'); }
+        for (const c of channels) try {
+          inside[c] = (await slack.conversations.info({ channel: c })).channel?.is_member ?? false;
+          if (inside[c]) await slack.conversations.history({ channel: c, limit: 1 }); // a private channel needs its own permission, so try it
+        } catch (e) { inside[c] = String((e as any).data?.error ?? 'could not look') + ((e as any).data?.needed ? `: needs ${(e as any).data.needed}` : ''); }
         return { at: new Date().toISOString(), bot: a.user, bot_id: a.user_id, may: can, inside };
       },
       questions: async (channel, after) => {

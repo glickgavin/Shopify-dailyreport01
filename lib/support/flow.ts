@@ -224,9 +224,9 @@ async function settleReply(d: Deps, id: string) {
   await say(d, c, ref ? `Done: the email to ${p.replyTo} was sent from Intercom. Approved by <@${c.reply_by}>.` : `Intercom has not confirmed the email to ${p.replyTo}. I have not sent it again. Please check the conversation first.`);
 }
 
-/** What the Slack app needs before a run: to read the channel and its reactions, to post, and to be a member. */
+/** What the Slack app needs before a run: to post, to read reactions, and to have read each channel as a member just now. */
 export function slackReady(check: Record<string, any>, channels: string[]): boolean {
-  return channels.length > 0 && ['chat:write', 'channels:history', 'reactions:read'].every((s) => check.may?.includes(s)) && channels.every((c) => check.inside?.[c] === true);
+  return channels.length > 0 && ['chat:write', 'reactions:read'].every((s) => check.may?.includes(s)) && channels.every((c) => check.inside?.[c] === true);
 }
 
 /** Once an hour, give or take the ten minutes between calls. */
