@@ -72,6 +72,10 @@ export function realDeps(): Deps {
       rpc: async (name, args) => must<any>(await db.rpc(name, args)),
     },
     shopify: {
+      orderEmail: async (number) => {
+        const r = await shopifyRead(`query($q: String!) { orders(first: 5, query: $q) { edges { node { name email } } } }`, { q: `name:${number}` });
+        return r.orders.edges.find((e: any) => e.node.name.replace(/\D/g, '') === number)?.node.email || null;
+      },
       credit: async (customerId, cents): Promise<Outcome> => {
         try {
           const r = (await shopifyOnce<any>(CREDIT, { id: customerId, input: { creditAmount: { amount: (cents / 100).toFixed(2), currencyCode: 'USD' } } }, SHOPIFY)).storeCreditAccountCredit;

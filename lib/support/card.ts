@@ -18,7 +18,7 @@ export function findings(p: Plan): { text: string; blocks: unknown[] } {
     text(p.findings.map((l) => `• ${esc(l)}`).join('\n')),
   ];
   if (p.cents) blocks.push(text(`*How the credit was worked out*\n${p.lines.map((l) => `• ${esc(l.text)}: ${usd(l.cents)}`).join('\n')}\n• *Credit due: ${usd(p.cents)}*`));
-  blocks.push(text(`*Is it one person?*\n${p.points.map((x) => `• ${WORD[x.state]}: ${esc(x.safe)}`).join('\n')}`));
+  if (p.points.length) blocks.push(text(`*Is it one person?*\n${p.points.map((x) => `• ${WORD[x.state]}: ${esc(x.safe)}`).join('\n')}`));
   return { text: esc(head), blocks };
 }
 

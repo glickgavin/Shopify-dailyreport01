@@ -9,12 +9,28 @@ import { blockedMessage, creditMessage, emailMessage, esc, findings, settleMessa
 const Desk = require('./engine.js');
 const usd: (c: number) => string = Desk.usd;
 
-/** The one customer email in a VIP question, or null when the message is not one. */
+/** The one customer email in a question about missing credit, or null when the message is not one. Price and membership questions are left to people. */
 export function question(text: string): string | null {
   const plain = text.replace(/<mailto:([^|>]+)(\|[^>]*)?>/g, ' $1 ');
   const mails = Array.from(new Set((plain.match(/[a-z0-9][a-z0-9._%+-]*@[a-z0-9-]+(?:\.[a-z0-9-]+)+/gi) ?? []).map((m) => m.toLowerCase().replace(/\.+$/, ''))))
     .filter((m) => !/@(storyboards\.io|magicportraits\.\w+)$/.test(m));
-  return mails.length === 1 && /\bvip\b|credit|credt|member|subscri|charged|payment/i.test(plain) ? mails[0] : null;
+  return mails.length === 1 && /cred[ie]?t(?!\s*card)|balance/i.test(plain) ? mails[0] : null;
+}
+/** An order number in the message, or null when there is none or more than one. */
+export function orderIn(text: string): string | null {
+  const plain = text.replace(/<[^>]*>/g, ' ').replace(/\S+@\S+|https?:\S+/g, ' ');
+  const found = Array.from(new Set(Array.from(plain.matchAll(/(?<![\d$.,+-])#?(\d{6})(?![\d.,-]*\d)/g), (m) => m[1])));
+  return found.length === 1 ? found[0] : null;
+}
+/** People mistype emails. When the message also names an order, the order's own email decides, and the thread says so. */
+async function whose(d: Deps, email: string, text: string): Promise<{ email: string; note: string }> {
+  const order = orderIn(text);
+  if (!order) return { email, note: '' };
+  try {
+    const real = (await d.shopify.orderEmail(order))?.toLowerCase();
+    if (!real || real === email) return { email, note: '' };
+    return { email: real, note: `The email in the question does not match order ${order}. That order is under ${esc(real)}, so I am checking that one.` };
+  } catch { return { email, note: `I could not look up order ${order}, so please check that it belongs to ${esc(email)}.` }; }
 }
 
 export async function makePlan(d: Deps, email: string, seen?: Case['seen']): Promise<Plan> {
@@ -257,7 +273,10 @@ export async function hourly(d: Deps): Promise<Record<string, number | string>> 
     let newest = cfg.seen_ts ?? `${Math.floor(Date.now() / 1000)}.000000`; // the first run starts from now, not from old questions
     if (cfg.seen_ts) for (const channel of cfg.channels) for (const m of await d.slack.questions(channel, cfg.seen_ts)) {
       const email = question(m.text);
-      if (email && await d.store.open({ channel, thread_ts: m.ts, email, asked_by: m.user })) did.asked++;
+      if (email) {
+        const who = await whose(d, email, m.text), c = await d.store.open({ channel, thread_ts: m.ts, email: who.email, asked_by: m.user });
+        if (c) { did.asked++; if (who.note) await say(d, c, who.note); }
+      }
       if (Number(m.ts) > Number(newest)) newest = m.ts;
     }
     await d.setConfig({ seen_ts: newest });

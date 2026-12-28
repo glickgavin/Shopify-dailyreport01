@@ -39,6 +39,7 @@ export interface Deps {
     rpc<T>(name: string, args: Record<string, unknown>): Promise<T>;
   };
   shopify: {
+    orderEmail(number: string): Promise<string | null>; // null: no such order
     credit(customerId: string, cents: number): Promise<Outcome>;
     creditsSince(customerId: string, since: string): Promise<{ id: string; cents: number; at: string }[]>;
   };

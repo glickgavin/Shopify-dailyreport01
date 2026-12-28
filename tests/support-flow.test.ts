@@ -2,7 +2,7 @@
    DB: SUPPORT_TEST_PSQL="psql -h ... -d t1"   Run: npx tsx tests/support-flow.test.ts */
 import { execFileSync } from 'child_process';
 import assert from 'assert';
-import { due, hourly, openMissed, question, rehearse, slackReady } from '../lib/support/flow';
+import { due, hourly, openMissed, orderIn, question, rehearse, slackReady } from '../lib/support/flow';
 import type { Case, Deps, Outcome, Talk } from '../lib/support/types';
 const Reader = require('../lib/support/read.js');
 
@@ -19,7 +19,7 @@ function world(o: { payments?: string[]; words?: string; note?: string; noMail?:
   const w = {
     credits: [] as { id: string; cents: number; at: string }[], posts: [] as string[], msgs: new Map<string, { text: string; all: string; by: string[]; edited: boolean }>(), asks: [] as { ts: string; user: string; text: string }[], sent: [] as string[],
     talk: { id: '900', email: EMAIL, shopifyId: '77', customerWroteAt: 100, replies: [] } as Talk,
-    creditDoes: 'ok' as 'ok' | 'refuse' | 'lost' | 'late', mailDoes: 'ok' as 'ok' | 'refuse' | 'lost', creditCalls: 0, hasShopify: true, events: [] as any[],
+    creditDoes: 'ok' as 'ok' | 'refuse' | 'lost' | 'late', mailDoes: 'ok' as 'ok' | 'refuse' | 'lost', creditCalls: 0, orders: {} as Record<string, string>, hasShopify: true, events: [] as any[],
   };
   const pays = o.payments ?? ['2026-09-17', '2026-10-17'];
   for (const [i, d] of Array.from(pays.entries())) sql(`insert into stripe_credit_invoices (stripe_invoice_id, customer_email, amount_paid, currency, status, invoice_data, allocation_status, allocation_error, created_at, retry_count) values ('in_${i}', '${EMAIL}', 2999, 'USD', 'paid', '{}', 'failed', 'customer_not_found: x', '${d}T01:20:00Z', 2)`);
@@ -51,6 +51,7 @@ function world(o: { payments?: string[]; words?: string; note?: string; noMail?:
       rpc: async <T,>(name: string, a: Record<string, unknown>) => { const s = `${name}(${Object.entries(a).map(([k, v]) => `${k} => ${q(v)}`).join(', ')})`; return JSON.parse(sql(`select to_json(${s})`)) as T; },
     },
     shopify: {
+      orderEmail: async (n) => { if (n === '999999') throw new Error('down'); return w.orders[n] ?? null; },
       credit: async (id, cents): Promise<Outcome> => {
         w.creditCalls++; assert.equal(id, GID);
         if (w.creditDoes === 'refuse') return { state: 'refused', detail: 'Store credit is off' };
@@ -86,6 +87,17 @@ const test = async (name: string, f: () => Promise<void>) => { await f(); consol
   await test('only a VIP question with one customer email starts a case', async () => {
     assert.equal(question('<mailto:ann@x.com|ann@x.com> <@U1> VIP since 2024, not added to shopify credt?'), 'ann@x.com');
     assert.equal(question('a@x.com where is this order, stuck?'), null); assert.equal(question('a@x.com b@x.com vip credit'), null); assert.equal(question('vip credit someone@storyboards.io'), null);
+  });
+  await test('a price or membership question is left to people, and an order number is read', async () => {
+    assert.equal(question('a@x.com please help with this customer and the VIP sub'), null); assert.equal(question('a@x.com says the credit card was charged twice'), null); assert.equal(question('a@x.com wrong balance'), 'a@x.com');
+    assert.equal(orderIn('<mailto:a123456@x.com|a123456@x.com> credit? 900123 <https://x.com/v/800749|x.com/v/800749>'), '900123'); assert.equal(orderIn('#900123 and #900124'), null); assert.equal(orderIn('$123456 or +1 555123456 or 1798439384.590769'), null);
+  });
+  await test('a mistyped email is replaced by the one on the order, and the thread says so', async () => {
+    const t = world(); t.w.orders['900123'] = EMAIL; await t.ask('2.1', '<mailto:anne@example.com|anne@example.com> no credit? 900123');
+    assert.equal(t.now().email, EMAIL); assert.match(t.w.posts[0], /does not match order 900123/); assert.match(t.msg('credit_ts'), /59\.98/);
+    const same = world(); same.w.orders['900123'] = EMAIL; await same.ask('2.1', `${EMAIL} no credit? #900123`); assert.doesNotMatch(same.w.posts[0], /order/);
+    const none = world(); await none.ask('2.1', `${EMAIL} no credit? #900123`); assert.equal(none.now().email, EMAIL);
+    const down = world(); await down.ask('2.1', `${EMAIL} no credit? #999999`); assert.match(down.w.posts[0], /could not look up order 999999/);
   });
   await test('off reads nothing and posts nothing', async () => { const t = world(); sql('update support_config set enabled = false'); await t.ask(); assert.equal(sql('select count(*) from support_cases'), '0'); assert.equal(t.w.posts.length, 0); });
   await test('nothing is posted until the Slack app may read, react and is in the channel; a rehearsal only writes the record', async () => {
