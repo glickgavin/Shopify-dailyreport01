@@ -224,6 +224,20 @@ async function settleReply(d: Deps, id: string) {
   await say(d, c, ref ? `Done: the email to ${p.replyTo} was sent from Intercom. Approved by <@${c.reply_by}>.` : `Intercom has not confirmed the email to ${p.replyTo}. I have not sent it again. Please check the conversation first.`);
 }
 
+/** What the Slack app needs before a run: to read the channel and its reactions, to post, and to be a member. */
+export function slackReady(check: Record<string, any>, channels: string[]): boolean {
+  return channels.length > 0 && ['chat:write', 'channels:history', 'reactions:read'].every((s) => check.may?.includes(s)) && channels.every((c) => check.inside?.[c] === true);
+}
+
+/** Reads a waiting case and records what would be posted. Posts nothing and changes nothing outside the record. */
+export async function rehearse(d: Deps): Promise<number> {
+  let n = 0;
+  for (const c of await d.store.fresh()) {
+    try { await d.store.note(c.id, 'rehearsed', await makePlan(d, c.email, c.seen)); n++; } catch (e) { await d.store.note(c.id, 'rehearsal failed', { why: (e as Error).message.slice(0, 300) }); }
+  }
+  return n;
+}
+
 /**
  * One hourly run: read new questions, answer them, confirm anything left half done, then act on each ✅.
  * A credit or an email is started once and afterwards only looked for, never repeated.

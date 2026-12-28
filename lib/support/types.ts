@@ -32,6 +32,7 @@ export interface Deps {
     open(c: { channel: string; thread_ts: string; email: string; asked_by: string }): Promise<Case | null>; // null: already asked
     get(id: string): Promise<Case | null>;
     set(id: string, patch: Partial<Case>): Promise<void>;
+    note(id: string, what: string, detail: unknown): Promise<void>; // into the case's record
     fresh(): Promise<Case[]>;    // not answered yet
     halfway(): Promise<Case[]>;  // something was started and not confirmed
     waiting(): Promise<Case[]>;  // waiting for a ✅

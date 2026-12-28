@@ -2,7 +2,7 @@
    DB: SUPPORT_TEST_PSQL="psql -h ... -d t1"   Run: npx tsx tests/support-flow.test.ts */
 import { execFileSync } from 'child_process';
 import assert from 'assert';
-import { hourly, openMissed, question } from '../lib/support/flow';
+import { hourly, openMissed, question, rehearse, slackReady } from '../lib/support/flow';
 import type { Case, Deps, Outcome, Talk } from '../lib/support/types';
 const Reader = require('../lib/support/read.js');
 
@@ -44,6 +44,7 @@ function world(o: { payments?: string[]; words?: string; note?: string; noMail?:
       open: async (c) => row<Case>(`insert into support_cases (channel, thread_ts, email, asked_by) values (${[c.channel, c.thread_ts, c.email, c.asked_by].map(q).join(',')}) on conflict do nothing returning *`),
       get: async (id) => one<Case>(`select * from support_cases where id = ${q(id)}`),
       set: async (id, p) => { sql(`update support_cases set ${Object.entries(p).map(([k, v]) => `${k} = ${q(v)}`).join(', ')} where id = ${q(id)}`); },
+      note: async (id, what, detail) => { sql(`insert into support_case_events (case_id, what, detail) values (${[id, what, detail].map(q).join(',')})`); },
       fresh: async () => many(`status in ('new','reading')`),
       halfway: async () => many(`credit_state in ('adding','unsure') or reply_state in ('sending','unsure') or (reply_state = 'queued' and credit_state = 'done')`),
       waiting: async () => many(`status = 'open' and ((credit_state = 'proposed' and (settle_ts is not null or credit_ts is not null)) or (reply_state = 'proposed' and reply_ts is not null))`),
@@ -87,6 +88,10 @@ const test = async (name: string, f: () => Promise<void>) => { await f(); consol
     assert.equal(question('a@x.com where is this order, stuck?'), null); assert.equal(question('a@x.com b@x.com vip credit'), null); assert.equal(question('vip credit someone@storyboards.io'), null);
   });
   await test('off reads nothing and posts nothing', async () => { const t = world(); sql('update support_config set enabled = false'); await t.ask(); assert.equal(sql('select count(*) from support_cases'), '0'); assert.equal(t.w.posts.length, 0); });
+  await test('nothing is posted until the Slack app may read, react and is in the channel; a rehearsal only writes the record', async () => {
+    const may = ['chat:write', 'channels:history', 'reactions:read']; assert(slackReady({ may, inside: { C1: true } }, ['C1'])); assert(!slackReady({ may: ['chat:write'], inside: { C1: true } }, ['C1'])); assert(!slackReady({ may, inside: { C1: false } }, ['C1'])); assert(!slackReady({ may, inside: { C1: 'missing_scope' } }, ['C1'])); assert(!slackReady({ may, inside: {} }, []));
+    const t = world(); sql(`insert into support_cases (channel, thread_ts, email, asked_by) values ('C1', '1.5', '${EMAIL}', 'U')`); assert.equal(await rehearse(t.d), 1); assert.equal(t.w.posts.length, 0); assert.equal(t.now().status, 'new'); assert.equal(sql(`select detail->>'cents' from support_case_events where what = 'rehearsed'`), '5998');
+  });
   await test('the first run after switching on skips old questions', async () => { const t = world(); sql('update support_config set seen_ts = null'); await t.ask(); assert.equal(sql('select count(*) from support_cases'), '0'); });
   await test('two runs at once: the second does nothing', async () => { const t = world(); sql('update support_config set run_at = now()'); await t.ask(); assert.equal(t.w.posts.length, 0); });
   await test('findings, credit and email are separate messages, once, with nothing private', async () => {

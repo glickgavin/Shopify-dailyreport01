@@ -65,6 +65,7 @@ export function realDeps(): Deps {
       get: async (id) => (/^[0-9a-f-]{36}$/.test(id) ? must<Case | null>(await db.from('support_cases').select('*').eq('id', id).maybeSingle()) : null),
       set: async (id, patch) => { must(await db.from('support_cases').update({ ...patch, updated_at: new Date().toISOString() }).eq('id', id)); },
       asked: async (email) => (must<any[]>(await db.from('support_cases').select('id').eq('email', email).limit(1))).length > 0,
+      note: async (id, what, detail) => { must(await db.from('support_case_events').insert({ case_id: id, what, detail })); },
       fresh: async () => must<Case[]>(await db.from('support_cases').select('*').in('status', ['new', 'reading']).order('created_at').limit(10)),
       halfway: async () => must<Case[]>(await db.from('support_cases').select('*').or('credit_state.in.(adding,unsure),reply_state.in.(sending,unsure),and(reply_state.eq.queued,credit_state.eq.done)').gt('updated_at', daysAgo(14)).limit(10)),
       waiting: async () => must<Case[]>(await db.from('support_cases').select('*').eq('status', 'open').or('and(credit_state.eq.proposed,settle_ts.not.is.null),and(credit_state.eq.proposed,credit_ts.not.is.null),and(reply_state.eq.proposed,reply_ts.not.is.null)').gt('created_at', daysAgo(30)).order('created_at').limit(40)),

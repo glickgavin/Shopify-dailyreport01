@@ -102,7 +102,7 @@
     },
     {
       "path": "/api/cron/support-hourly",
-      "schedule": "45 * * * *"
+      "schedule": "58 * * * *"
     }
   ]
 }
