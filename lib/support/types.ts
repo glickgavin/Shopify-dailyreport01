@@ -16,7 +16,9 @@ export interface Case {
   credit_state: CreditState; credit_by: string | null; credit_at: string | null; credit_ref: string | null;
   reply_state: ReplyState; reply_by: string | null; reply_at: string | null; reply_ref: string | null; updated_at: string;
 }
-export interface Config { enabled: boolean; live: boolean; retry_missing: boolean; channels: string[]; approvers: string[]; seen_ts: string | null; worked_at: string | null }
+export interface Config { enabled: boolean; live: boolean; retry_missing: boolean; channels: string[]; approvers: string[]; seen_ts: string | null; worked_at: string | null; answer_any: boolean }
+export interface Rule { id: string; topic: string; applies_when: string; what_to_do: string; state: 'proposed' | 'active' | 'retired'; question_id: string | null; replaces: string | null; written_by: string; post_ts: string | null }
+export interface AnyQuestion { id: string; channel: string; thread_ts: string; asked_by: string; words: string; orders: string[]; emails: string[]; status: 'new' | 'answered' | 'ignored' | 'failed'; attempts: number; answer: { findings: string[]; suggestion: string } | null; rule_id: string | null; heard_ts: string | null }
 export type Outcome = { state: 'done'; ref: string; detail?: string } | { state: 'refused' | 'unsure'; detail: string };
 export interface Talk { id: string; email: string; shopifyId: string; customerWroteAt: number; replies: { id: string; at: number; text: string }[] }
 /** Who put a ✅ on one of the tool's own messages, by Slack account, and whether that message was changed since. */
@@ -43,10 +45,24 @@ export interface Deps {
     credit(customerId: string, cents: number): Promise<Outcome>;
     creditsSince(customerId: string, since: string): Promise<{ id: string; cents: number; at: string }[]>;
   };
+  desk: { // any other question, and the rules people approved for it
+    ready(): boolean; // the site has an AI key
+    order(number: string): Promise<unknown | null>;
+    customer(email: string): Promise<unknown>;
+    think<T>(what: 'answer' | 'learn', task: string, material: string): Promise<T>;
+    openQuestion(q: Pick<AnyQuestion, 'channel' | 'thread_ts' | 'asked_by' | 'words' | 'orders' | 'emails'>): Promise<boolean>; // false: already there
+    questions(status: 'new' | 'answered'): Promise<AnyQuestion[]>;
+    setQuestion(id: string, patch: Partial<AnyQuestion>): Promise<void>;
+    rules(state: 'active' | 'proposed'): Promise<Rule[]>;
+    addRule(r: Pick<Rule, 'topic' | 'applies_when' | 'what_to_do' | 'question_id' | 'replaces' | 'written_by'>): Promise<Rule>;
+    setRule(id: string, patch: Partial<Rule>): Promise<void>;
+    approveRule(id: string, by: string): Promise<boolean>;
+  };
   mail: { talk(id: string): Promise<Talk>; reply(id: string, text: string): Promise<Outcome> };
   slack: {
     check(channels: string[]): Promise<Record<string, unknown>>;
     questions(channel: string, after: string): Promise<{ ts: string; user: string; text: string }[]>; // new messages by people, oldest first
+    replies(channel: string, thread_ts: string, after: string): Promise<{ ts: string; user: string; text: string }[]>;                 // by people, oldest first
     marks(channel: string, thread_ts: string): Promise<Record<string, Mark>>;                          // by message ts, the tool's own messages only
     post(channel: string, thread_ts: string | null, text: string, blocks?: unknown[]): Promise<string>;
     update(channel: string, ts: string, text: string, blocks: unknown[]): Promise<void>;

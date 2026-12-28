@@ -1,9 +1,14 @@
+import Anthropic from '@anthropic-ai/sdk';
+import { zodOutputFormat } from '@anthropic-ai/sdk/helpers/zod';
+import { z } from 'zod';
 import { WebClient } from '@slack/web-api';
 import { supabaseAdmin } from '@/lib/supabase';
 import { stripe } from '@/lib/stripe';
 import { shopifyOnce, ShopifyOnceError } from '@/lib/shopify';
 import type { Case, Deps, Mark, Outcome, Talk } from './types';
 import { esc } from './card';
+import { makePlan } from './flow';
+import { nameless } from './any';
 
 const Reader = require('./read.js');
 const db = supabaseAdmin as any;
@@ -48,6 +53,36 @@ async function intercom(method: string, path: string, body?: unknown): Promise<a
   return res.json();
 }
 
+// ── any other question ───────────────────────────────────────────────────────
+const SHAPES = {
+  answer: z.object({ asks: z.boolean(), findings: z.array(z.string()), suggestion: z.string(), rule_id: z.string().nullable(), reply: z.string().nullable() }),
+  learn: z.object({ kind: z.enum(['rule', 'remove', 'none']), topic: z.string(), applies_when: z.string(), what_to_do: z.string() }),
+};
+async function think(what: keyof typeof SHAPES, task: string, material: string): Promise<any> {
+  const r = await new Anthropic({ timeout: 90_000, maxRetries: 1 }).messages.parse({
+    model: process.env.SUPPORT_AI_MODEL || 'claude-opus-5-6', max_tokens: 12_000, system: task, messages: [{ role: 'user', content: material }],
+    output_config: { effort: 'medium', format: zodOutputFormat(SHAPES[what]) },
+  });
+  if (r.stop_reason !== 'end_turn' || !r.parsed_output) throw new Error(`no usable answer: ${r.stop_reason}`);
+  return r.parsed_output;
+}
+// No name, address, email, phone or card detail leaves with these facts.
+const ORDER = `query($q: String!) { orders(first: 5, query: $q) { edges { node { name createdAt cancelledAt displayFinancialStatus displayFulfillmentStatus shippingAddress { countryCodeV2 } paymentGatewayNames
+  totalPriceSet { shopMoney { amount } } shippingLines(first: 5) { edges { node { discountedPriceSet { shopMoney { amount } } } } } refunds { createdAt note totalRefundedSet { shopMoney { amount } } } totalTaxSet { shopMoney { amount } } totalRefundedSet { shopMoney { amount } }
+  lineItems(first: 60) { edges { node { title variantTitle quantity currentQuantity originalUnitPriceSet { shopMoney { amount } } discountedUnitPriceAfterAllDiscountsSet { shopMoney { amount } } } } }
+  fulfillments(first: 10) { createdAt displayStatus inTransitAt deliveredAt estimatedDeliveryAt trackingInfo { company number } } } } } }`;
+export function orderFacts(o: any) {
+  const usd = (m: any) => `$${Number(m?.shopMoney?.amount ?? 0).toFixed(2)}`, day = (s: string | null) => s?.slice(0, 10) ?? null;
+  return {
+    ordered: day(o.createdAt), cancelled: day(o.cancelledAt), payment: o.displayFinancialStatus, paid_with: o.paymentGatewayNames, fulfillment: o.displayFulfillmentStatus, ships_to_country: o.shippingAddress?.countryCodeV2 ?? null,
+    order_total: usd(o.totalPriceSet), tax: usd(o.totalTaxSet), refunded_total: usd(o.totalRefundedSet),
+    shipping_charged: usd({ shopMoney: { amount: o.shippingLines.edges.reduce((n: number, e: any) => n + Number(e.node.discountedPriceSet.shopMoney.amount), 0) } }),
+    refunds: o.refunds.map((r: any) => ({ on: day(r.createdAt), amount: usd(r.totalRefundedSet), staff_note: r.note ? nameless(r.note) : null })),
+    items: o.lineItems.edges.map((e: any) => e.node).map((l: any) => ({ product: [l.title, l.variantTitle].filter(Boolean).join(', '), quantity: l.quantity, removed_or_refunded: l.quantity - l.currentQuantity, list_price_each: usd(l.originalUnitPriceSet), paid_each: usd(l.discountedUnitPriceAfterAllDiscountsSet) })),
+    parcels: o.fulfillments.map((f: any) => ({ created: day(f.createdAt), status: f.displayStatus, in_transit: day(f.inTransitAt), delivered: day(f.deliveredAt), expected: day(f.estimatedDeliveryAt), tracking: f.trackingInfo })),
+  };
+}
+
 // ── acting ───────────────────────────────────────────────────────────────────
 const CREDIT = `mutation($id: ID!, $input: StoreCreditAccountCreditInput!) { storeCreditAccountCredit(id: $id, creditInput: $input) {
   storeCreditAccountTransaction { id } userErrors { message } } }`;
@@ -56,8 +91,8 @@ const HISTORY = `query($id: ID!) { customer(id: $id) { storeCreditAccounts(first
 
 export function realDeps(): Deps {
   const slack = new WebClient(process.env.SLACK_BOT_TOKEN, { retryConfig: { retries: 2 } });
-  return {
-    config: async () => must<any>(await db.from('support_config').select('enabled, live, retry_missing, channels, approvers, seen_ts, worked_at').eq('id', 1).single()),
+  const self: Deps = {
+    config: async () => must<any>(await db.from('support_config').select('enabled, live, retry_missing, channels, approvers, seen_ts, worked_at, answer_any').eq('id', 1).single()),
     setConfig: async (patch) => { must(await db.from('support_config').update(patch).eq('id', 1)); },
     read: (email) => Reader.read(email, call),
     store: {
@@ -90,6 +125,22 @@ export function realDeps(): Deps {
           .filter((n: any) => n.id && n.amount.currencyCode === 'USD' && new Date(n.createdAt).getTime() >= new Date(since).getTime() - 30_000)
           .map((n: any) => ({ id: n.id, cents: Math.round(parseFloat(n.amount.amount) * 100), at: n.createdAt }));
       },
+    },
+    desk: {
+      ready: () => !!process.env.ANTHROPIC_API_KEY,
+      order: async (number) => {
+        const r = await shopifyRead(ORDER, { q: `name:${number}` }), o = r.orders.edges.find((e: any) => e.node.name.replace(/\D/g, '') === number)?.node;
+        return o ? orderFacts(o) : null;
+      },
+      customer: async (email) => { const p = await makePlan(self, email); return { vip_and_credit: p.findings, credit_due_but_missing: `$${(p.cents / 100).toFixed(2)}` }; },
+      think,
+      openQuestion: async (q) => { const r = await db.from('support_questions').insert(q); if (r.error?.code === '23505') return false; must(r); return true; },
+      questions: async (status) => must<any>(await db.from('support_questions').select('*').eq('status', status).gt('created_at', daysAgo(30)).order('created_at').limit(40)),
+      setQuestion: async (id, patch) => { must(await db.from('support_questions').update(patch).eq('id', id)); },
+      rules: async (state) => must<any>(await db.from('support_rules').select('*').eq('state', state).order('created_at').limit(200)),
+      addRule: async (r) => must<any>(await db.from('support_rules').insert(r).select('*').single()),
+      setRule: async (id, patch) => { must(await db.from('support_rules').update(patch).eq('id', id)); },
+      approveRule: async (id, by) => must<boolean>(await db.rpc('support_approve_rule', { p_rule: id, p_by: by })),
     },
     mail: {
       talk: async (id): Promise<Talk> => {
@@ -127,7 +178,11 @@ export function realDeps(): Deps {
           out.push(...(r.messages ?? []));
           cursor = r.response_metadata?.next_cursor || undefined;
         } while (cursor && out.length < 2000);
-        return out.filter((m) => !m.subtype && !m.bot_id && m.user && (!m.thread_ts || m.thread_ts === m.ts)).map((m) => ({ ts: m.ts, user: m.user, text: m.text ?? '' })).sort((a, b) => Number(a.ts) - Number(b.ts));
+        return out.filter((m) => (!m.subtype || m.subtype === 'file_share') && !m.bot_id && m.user && (!m.thread_ts || m.thread_ts === m.ts)).map((m) => ({ ts: m.ts, user: m.user, text: (m.text ?? '') + (m.files?.length ? ' [attached a picture or file]' : '') })).sort((a, b) => Number(a.ts) - Number(b.ts));
+      },
+      replies: async (channel, thread_ts, after) => {
+        const r = await slack.conversations.replies({ channel, ts: thread_ts, oldest: after, limit: 200 });
+        return ((r.messages ?? []) as any[]).filter((m) => (!m.subtype || m.subtype === 'file_share') && !m.bot_id && m.user && m.ts !== thread_ts && Number(m.ts) > Number(after)).map((m) => ({ ts: m.ts, user: m.user, text: m.text ?? '' })).sort((a, b) => Number(a.ts) - Number(b.ts));
       },
       marks: async (channel, thread_ts) => {
         const me = (await slack.auth.test()).user_id, out: Record<string, Mark> = {};
@@ -143,4 +198,5 @@ export function realDeps(): Deps {
       update: async (channel, ts, text, blocks) => { await slack.chat.update({ channel, ts, text, blocks: blocks as any }); },
     },
   };
+  return self;
 }

@@ -3,7 +3,8 @@
 import { execFileSync } from 'child_process';
 import assert from 'assert';
 import { due, hourly, openMissed, orderIn, question, rehearse, slackReady } from '../lib/support/flow';
-import type { Case, Deps, Outcome, Talk } from '../lib/support/types';
+import { madeUp, subject } from '../lib/support/any';
+import type { AnyQuestion, Case, Deps, Outcome, Rule, Talk } from '../lib/support/types';
 const Reader = require('../lib/support/read.js');
 
 const [bin, ...base] = process.env.SUPPORT_TEST_PSQL!.split(' ');
@@ -12,14 +13,15 @@ const sql = (s: string) => execFileSync(bin, [...base, '-U', 'postgres', '-Atq',
 const one = <T,>(s: string): T | null => { const o = sql(`select row_to_json(x) from (${s}) x`); return o ? JSON.parse(o.split('\n')[0]) : null; };
 const row = <T,>(s: string): T | null => { const o = sql(s.replace(/returning \*$/, 'returning row_to_json(support_cases.*)')); return o ? JSON.parse(o) : null; };
 
+const list = <T,>(s: string): T[] => JSON.parse(sql(`select coalesce(json_agg(x), '[]') from (${s}) x`));
 const many = (where: string): Case[] => JSON.parse(sql(`select coalesce(json_agg(c order by created_at), '[]') from support_cases c where ${where}`));
 const YES = ['UANN', 'UBEN', 'UCARA'], EMAIL = 'ann@example.com', GID = 'gid://shopify/Customer/77';
 function world(o: { payments?: string[]; words?: string; note?: string; noMail?: boolean } = {}) {
-  sql(`truncate support_cases, support_case_events cascade; truncate stripe_credit_invoices, stripe_credit_logs cascade; truncate support_old_balances; update support_config set enabled = true, live = true, retry_missing = false, channels = '{C1}', approvers = '{${YES.join(',')}}', seen_ts = '1.0', run_at = null`);
+  sql(`truncate support_cases, support_case_events, support_rules, support_questions cascade; truncate stripe_credit_invoices, stripe_credit_logs cascade; truncate support_old_balances; update support_config set enabled = true, live = true, retry_missing = false, channels = '{C1}', approvers = '{${YES.join(',')}}', answer_any = false, seen_ts = '1.0', run_at = null`);
   const w = {
     credits: [] as { id: string; cents: number; at: string }[], posts: [] as string[], msgs: new Map<string, { text: string; all: string; by: string[]; edited: boolean }>(), asks: [] as { ts: string; user: string; text: string }[], sent: [] as string[],
     talk: { id: '900', email: EMAIL, shopifyId: '77', customerWroteAt: 100, replies: [] } as Talk,
-    creditDoes: 'ok' as 'ok' | 'refuse' | 'lost' | 'late', mailDoes: 'ok' as 'ok' | 'refuse' | 'lost', creditCalls: 0, orders: {} as Record<string, string>, hasShopify: true, events: [] as any[],
+    creditDoes: 'ok' as 'ok' | 'refuse' | 'lost' | 'late', mailDoes: 'ok' as 'ok' | 'refuse' | 'lost', creditCalls: 0, orders: {} as Record<string, string>, hasShopify: true, events: [] as any[], key: true, facts: {} as Record<string, any>, said: [] as { thread: string; ts: string; user: string; text: string }[], ai: [] as { what: string; material: string }[], think: (() => { throw new Error('no AI in this test'); }) as (what: string, material: string) => any,
   };
   const pays = o.payments ?? ['2026-09-17', '2026-10-17'];
   for (const [i, d] of Array.from(pays.entries())) sql(`insert into stripe_credit_invoices (stripe_invoice_id, customer_email, amount_paid, currency, status, invoice_data, allocation_status, allocation_error, created_at, retry_count) values ('in_${i}', '${EMAIL}', 2999, 'USD', 'paid', '{}', 'failed', 'customer_not_found: x', '${d}T01:20:00Z', 2)`);
@@ -60,6 +62,17 @@ function world(o: { payments?: string[]; words?: string; note?: string; noMail?:
       },
       creditsSince: async (_i, since) => w.credits.filter((c) => Date.parse(c.at) >= Date.parse(since) - 30000),
     },
+    desk: {
+      ready: () => w.key, order: async (n) => w.facts[n] ?? null, customer: async () => ({ vip_and_credit: [], credit_due_but_missing: '$0.00' }),
+      think: async (what, _t, material) => { w.ai.push({ what, material }); return w.think(what, material); },
+      openQuestion: async (q_) => sql(`insert into support_questions (channel, thread_ts, asked_by, words, orders, emails) values (${[q_.channel, q_.thread_ts, q_.asked_by, q_.words].map(q).join(',')}, '{${q_.orders}}', '{${q_.emails}}') on conflict do nothing returning id`) !== '',
+      questions: async (s) => list<AnyQuestion>(`select * from support_questions where status = ${q(s)} order by created_at`),
+      setQuestion: async (id, p) => { sql(`update support_questions set ${Object.entries(p).map(([k, v]) => `${k} = ${q(v)}`).join(', ')} where id = ${q(id)}`); },
+      rules: async (s) => list<Rule>(`select * from support_rules where state = ${q(s)} order by created_at`),
+      addRule: async (r) => { const id = sql(`insert into support_rules (${Object.keys(r).join(',')}) values (${Object.values(r).map(q).join(',')}) returning id`); return list<Rule>(`select * from support_rules where id = '${id}'`)[0]; },
+      setRule: async (id, p) => { sql(`update support_rules set ${Object.entries(p).map(([k, v]) => `${k} = ${q(v)}`).join(', ')} where id = ${q(id)}`); },
+      approveRule: async (id, by) => sql(`select support_approve_rule(${q(id)}, ${q(by)})`) === 't',
+    },
     mail: {
       talk: async () => JSON.parse(JSON.stringify(w.talk)),
       reply: async (_i, text): Promise<Outcome> => {
@@ -70,6 +83,7 @@ function world(o: { payments?: string[]; words?: string; note?: string; noMail?:
     },
     slack: {
       check: async () => ({}), questions: async (_c, after) => w.asks.filter((m) => Number(m.ts) > Number(after)),
+      replies: async (_c, thread, after) => w.said.filter((m) => m.thread === thread && Number(m.ts) > Number(after)),
       marks: async () => Object.fromEntries(Array.from(w.msgs).map(([ts, m]) => [ts, { by: m.by, edited: m.edited }])),
       post: async (_c, _t, text, blocks) => { const ts = String(++n); w.posts.push(text); w.msgs.set(ts, { text, all: JSON.stringify(blocks ?? text), by: [], edited: false }); return ts; },
       update: async (_c, ts, text, blocks) => { Object.assign(w.msgs.get(ts)!, { text, all: JSON.stringify(blocks) }); },
@@ -98,6 +112,47 @@ const test = async (name: string, f: () => Promise<void>) => { await f(); consol
     const same = world(); same.w.orders['900123'] = EMAIL; await same.ask('2.1', `${EMAIL} no credit? #900123`); assert.doesNotMatch(same.w.posts[0], /order/);
     const none = world(); await none.ask('2.1', `${EMAIL} no credit? #900123`); assert.equal(none.now().email, EMAIL);
     const down = world(); await down.ask('2.1', `${EMAIL} no credit? #999999`); assert.match(down.w.posts[0], /could not look up order 999999/);
+  });
+  await test('order numbers and emails are found, and figures that were not given are caught', async () => {
+    assert.deepEqual(subject('Orders 900201/2 and <mailto:Ann@x.com|Ann@x.com> <https://x.com/app/304820568|x.com/app/304820568>'), { orders: ['900201', '900202'], emails: ['ann@x.com'] }); assert.equal(subject('good morning, all done'), null);
+    assert.deepEqual(madeUp('Paid $14 each, tracking 1ZTEST00001, by 2026-11-27', '{"paid":"$14.00","t":"1ZTEST00001"}'), []); assert.deepEqual(madeUp('Refund $20.50 on 900999', '$14.00 900111'), ['$20.50', '900999']);
+  });
+  const fine = { asks: true, findings: ['Each board cost $14.00.'], suggestion: 'Send the prices.', rule_id: null, reply: 'Hi Ann,\n\nEach board was $14.00.' };
+  const anyWorld = () => { const t = world(); sql('update support_config set answer_any = true'); t.w.facts['900123'] = { items: [{ product: 'Board', paid_each: '$14.00' }] }; t.w.think = () => fine; return t; };
+  const say = (t: any, thread: string, user: string, text: string) => t.w.said.push({ thread, user, text, ts: String(1000 + t.w.said.length) });
+  const lesson = { kind: 'rule', topic: 'Cost per product', applies_when: 'Someone asks what was paid per item.', what_to_do: 'List the paid price of each item.' };
+  const text = (t: any) => Array.from(t.w.msgs.values() as any).map((m: any) => m.all).join('\n');
+  await test('other questions wait until they are switched on and a key is there', async () => {
+    const t = anyWorld(); sql('update support_config set answer_any = false'); await t.ask('2.1', '900123 cost per product?'); assert.equal(t.w.posts.length, 0);
+    const k = anyWorld(); k.w.key = false; await k.ask('2.1', '900123 cost per product?'); assert.equal(k.w.posts.length, 0); assert.equal(k.w.ai.length, 0);
+  });
+  await test('a question is answered once from the facts, and no email goes to the AI', async () => {
+    const t = anyWorld(); await t.ask('2.1', '900123 <mailto:ann@example.com|ann@example.com> cost per product paid?'); await t.run();
+    assert.equal(t.w.posts.length, 1); assert.match(text(t), /Each board cost \$14\.00/); assert.match(text(t), /No saved rule covers this yet/); assert.doesNotMatch(t.w.ai[0].material, /ann@example/); assert.equal(sql('select count(*) from support_cases'), '0');
+    const n = anyWorld(); n.w.think = () => ({ ...fine, asks: false }); await n.ask('2.1', '900123 was for a mug, all good'); assert.equal(n.w.posts.length, 0);
+  });
+  await test('a made-up figure is never posted', async () => {
+    const t = anyWorld(); t.w.think = () => ({ ...fine, suggestion: 'Refund $99.00' }); await t.ask('2.1', '900123 price?'); await t.run(); await t.run(); await t.run();
+    assert.equal(t.w.ai.length, 6); assert.equal(t.w.posts.length, 1); assert.match(t.w.posts[0], /by hand/);
+  });
+  await test('a rule is learned from an approver, counts only after a ✅, and is then used', async () => {
+    const t = anyWorld(); await t.ask('2.1', '900123 cost per product?'); t.w.think = (w) => (w === 'learn' ? lesson : fine);
+    say(t, '2.1', 'USTAFF', 'just list them'); await t.run(); assert.equal(sql('select count(*) from support_rules'), '0', 'only approvers write rules');
+    say(t, '2.1', 'UBEN', 'always list the paid price of each item'); await t.run(); const post = sql('select post_ts from support_rules'); assert.match(t.w.msgs.get(post)!.all, /Save this as a rule/); assert.equal(sql('select state from support_rules'), 'proposed');
+    t.w.msgs.get(post)!.by.push('USTRANGER'); await t.run(); assert.equal(sql('select state from support_rules'), 'proposed'); assert.throws(() => sql(`select support_approve_rule(id, 'USTRANGER') from support_rules`));
+    t.w.msgs.get(post)!.by.push('UANN'); await t.run(); await t.run(); assert.equal(sql('select state from support_rules'), 'active'); assert.equal(t.w.posts.filter((p) => /Saved, approved by <@UANN>/.test(p)).length, 1);
+    const id = sql('select id from support_rules'); t.w.think = (_w, m) => { assert.match(m, new RegExp(id)); return { ...fine, rule_id: id }; }; await t.ask('3.1', '900123 what did they pay each?'); assert.match(text(t), /Saved rule used: \*Cost per product/);
+    // Changing it needs a new ✅, and the old wording counts until then.
+    t.w.think = (w) => (w === 'learn' ? { ...lesson, what_to_do: 'List the paid price and the discount.' } : fine); say(t, '3.1', 'UCARA', 'also show the discount'); await t.run(); assert.equal(sql(`select state from support_rules where id = '${id}'`), 'active');
+    t.w.msgs.get(sql(`select post_ts from support_rules where state = 'proposed'`))!.by.push('UBEN'); await t.run(); assert.equal(sql(`select string_agg(state, ',' order by created_at) from support_rules`), 'retired,active');
+    t.w.asks.push({ ts: '4.1', user: 'UBEN', text: 'show rules' }); await t.run(); assert.match(text(t).split('\n').at(-1)!, /and the discount/);
+    t.w.think = () => ({ ...lesson, kind: 'remove' }); say(t, '3.1', 'UBEN', 'stop using this rule'); await t.run(); assert.equal(sql(`select count(*) from support_rules where state = 'active'`), '0');
+  });
+  await test('an edited rule message, an invented rule id and a rule about one customer do not count', async () => {
+    const t = anyWorld(); t.w.think = (w) => (w === 'learn' ? lesson : { ...fine, rule_id: '00000000-0000-0000-0000-000000000000' }); await t.ask('2.1', '900123 price?'); assert.match(text(t), /No saved rule covers this yet/);
+    say(t, '2.1', 'UBEN', 'list prices'); await t.run(); const m = t.w.msgs.get(sql('select post_ts from support_rules'))!; m.by.push('UBEN'); m.edited = true; await t.run(); assert.equal(sql('select state from support_rules'), 'proposed');
+    const o = anyWorld(); await o.ask('2.1', '900123 price?'); o.w.think = () => ({ ...lesson, what_to_do: 'Do it for order 900123.' }); say(o, '2.1', 'UBEN', 'ok for this one'); await o.run(); assert.equal(sql('select count(*) from support_rules'), '0'); assert.match(o.w.posts.at(-1)!, /every customer/);
+    const p = anyWorld(); await p.ask('2.1', '900123 price?'); p.w.think = () => ({ ...lesson, kind: 'none' }); say(p, '2.1', 'UBEN', 'thanks'); await p.run(); await p.run(); assert.equal(p.w.posts.length, 1); assert.equal(p.w.ai.length, 2);
   });
   await test('off reads nothing and posts nothing', async () => { const t = world(); sql('update support_config set enabled = false'); await t.ask(); assert.equal(sql('select count(*) from support_cases'), '0'); assert.equal(t.w.posts.length, 0); });
   await test('nothing is posted until the Slack app may read, react and is in the channel; a rehearsal only writes the record', async () => {

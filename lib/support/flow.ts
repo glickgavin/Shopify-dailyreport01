@@ -1,5 +1,6 @@
 import { createHash } from 'crypto';
 import type { Case, Config, Deps, Plan, Talk } from './types';
+import { anyQuestions, showRules, subject } from './any';
 import { blockedMessage, creditMessage, emailMessage, esc, findings, settleMessage } from './card';
 
 // From a question in Slack to an approved credit and email. Each has its own message and its own ✅;
@@ -265,7 +266,8 @@ export async function hourly(d: Deps): Promise<Record<string, number | string>> 
   const cfg = await d.config();
   if (!cfg.enabled || !cfg.channels.length) return { status: 'off' };
   if (!(await d.store.rpc<boolean>('support_start_run', {}))) return { status: 'already running' };
-  const did = { asked: 0, answered: 0, confirmed: 0, looked: 0, failed: 0 };
+  const any = cfg.answer_any && d.desk.ready();
+  const did: Record<string, number> = { asked: 0, answered: 0, confirmed: 0, looked: 0, failed: 0 };
   const each = async (cases: Case[], f: (c: Case) => Promise<unknown>) => {
     for (const c of cases) try { await f(c); } catch (e) { did.failed++; console.error(`[support] ${c.id}: ${(e as Error).message}`); }
   };
@@ -276,6 +278,10 @@ export async function hourly(d: Deps): Promise<Record<string, number | string>> 
       if (email) {
         const who = await whose(d, email, m.text), c = await d.store.open({ channel, thread_ts: m.ts, email: who.email, asked_by: m.user });
         if (c) { did.asked++; if (who.note) await say(d, c, who.note); }
+      } else if (any) {
+        const about = subject(m.text);
+        if (cfg.approvers.includes(m.user) && /^\s*(show|list)( the| all)?( saved)? rules\W*$/i.test(m.text)) await showRules(d, channel, m.ts);
+        else if (about && await d.desk.openQuestion({ channel, thread_ts: m.ts, asked_by: m.user, words: m.text.slice(0, 4000), ...about })) did.asked++;
       }
       if (Number(m.ts) > Number(newest)) newest = m.ts;
     }
@@ -289,6 +295,7 @@ export async function hourly(d: Deps): Promise<Record<string, number | string>> 
     });
     if (cfg.live) await each(waiting, async (c) => { did.looked++; await act(d, c, cfg); });
     await each(await d.store.fresh(), async (c) => { did.answered++; await answer(d, c); });
+    if (any) for (const [k, n] of Object.entries(await anyQuestions(d, cfg))) did[k] = (did[k] ?? 0) + n;
   } finally { await d.setConfig({ run_at: null }); }
   return did;
 }
