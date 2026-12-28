@@ -57,7 +57,7 @@ const HISTORY = `query($id: ID!) { customer(id: $id) { storeCreditAccounts(first
 export function realDeps(): Deps {
   const slack = new WebClient(process.env.SLACK_BOT_TOKEN, { retryConfig: { retries: 2 } });
   return {
-    config: async () => must<any>(await db.from('support_config').select('enabled, live, retry_missing, channels, approvers, seen_ts').eq('id', 1).single()),
+    config: async () => must<any>(await db.from('support_config').select('enabled, live, retry_missing, channels, approvers, seen_ts, worked_at').eq('id', 1).single()),
     setConfig: async (patch) => { must(await db.from('support_config').update(patch).eq('id', 1)); },
     read: (email) => Reader.read(email, call),
     store: {

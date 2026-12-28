@@ -16,7 +16,7 @@ export interface Case {
   credit_state: CreditState; credit_by: string | null; credit_at: string | null; credit_ref: string | null;
   reply_state: ReplyState; reply_by: string | null; reply_at: string | null; reply_ref: string | null; updated_at: string;
 }
-export interface Config { enabled: boolean; live: boolean; retry_missing: boolean; channels: string[]; approvers: string[]; seen_ts: string | null }
+export interface Config { enabled: boolean; live: boolean; retry_missing: boolean; channels: string[]; approvers: string[]; seen_ts: string | null; worked_at: string | null }
 export type Outcome = { state: 'done'; ref: string; detail?: string } | { state: 'refused' | 'unsure'; detail: string };
 export interface Talk { id: string; email: string; shopifyId: string; customerWroteAt: number; replies: { id: string; at: number; text: string }[] }
 /** Who put a ✅ on one of the tool's own messages, by Slack account, and whether that message was changed since. */

@@ -229,6 +229,9 @@ export function slackReady(check: Record<string, any>, channels: string[]): bool
   return channels.length > 0 && ['chat:write', 'channels:history', 'reactions:read'].every((s) => check.may?.includes(s)) && channels.every((c) => check.inside?.[c] === true);
 }
 
+/** Once an hour, give or take the ten minutes between calls. */
+export const due = (cfg: Config, now: number) => !cfg.worked_at || now - new Date(cfg.worked_at).getTime() > 55 * 60_000;
+
 /** Reads a waiting case and records what would be posted. Posts nothing and changes nothing outside the record. */
 export async function rehearse(d: Deps): Promise<number> {
   let n = 0;

@@ -2,7 +2,7 @@
    DB: SUPPORT_TEST_PSQL="psql -h ... -d t1"   Run: npx tsx tests/support-flow.test.ts */
 import { execFileSync } from 'child_process';
 import assert from 'assert';
-import { hourly, openMissed, question, rehearse, slackReady } from '../lib/support/flow';
+import { due, hourly, openMissed, question, rehearse, slackReady } from '../lib/support/flow';
 import type { Case, Deps, Outcome, Talk } from '../lib/support/types';
 const Reader = require('../lib/support/read.js');
 
@@ -92,6 +92,7 @@ const test = async (name: string, f: () => Promise<void>) => { await f(); consol
     const may = ['chat:write', 'channels:history', 'reactions:read']; assert(slackReady({ may, inside: { C1: true } }, ['C1'])); assert(!slackReady({ may: ['chat:write'], inside: { C1: true } }, ['C1'])); assert(!slackReady({ may, inside: { C1: false } }, ['C1'])); assert(!slackReady({ may, inside: { C1: 'missing_scope' } }, ['C1'])); assert(!slackReady({ may, inside: {} }, []));
     const t = world(); sql(`insert into support_cases (channel, thread_ts, email, asked_by) values ('C1', '1.5', '${EMAIL}', 'U')`); assert.equal(await rehearse(t.d), 1); assert.equal(t.w.posts.length, 0); assert.equal(t.now().status, 'new'); assert.equal(sql(`select detail->>'cents' from support_case_events where what = 'rehearsed'`), '5998');
   });
+  await test('the work is done once an hour', async () => { const at = (m: number) => ({ worked_at: new Date(Date.now() - m * 60_000).toISOString() }) as any; assert(due({ worked_at: null } as any, Date.now())); assert(!due(at(10), Date.now())); assert(!due(at(50), Date.now())); assert(due(at(60), Date.now())); });
   await test('the first run after switching on skips old questions', async () => { const t = world(); sql('update support_config set seen_ts = null'); await t.ask(); assert.equal(sql('select count(*) from support_cases'), '0'); });
   await test('two runs at once: the second does nothing', async () => { const t = world(); sql('update support_config set run_at = now()'); await t.ask(); assert.equal(t.w.posts.length, 0); });
   await test('findings, credit and email are separate messages, once, with nothing private', async () => {
