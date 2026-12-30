@@ -20,9 +20,24 @@ export async function GET(req: NextRequest) {
     filters(db.from('product_cleanup_candidates').select('id', { count: 'exact', head: true }))
       .then((r: any) => r.count ?? 0);
 
+  // Batches must be paged: PostgREST caps unpaged selects at 1,000 rows, and
+  // past that cap "approve all" silently missed the overflow (batches stuck
+  // in 'ready' that the UI never showed).
+  const fetchAllBatches = async () => {
+    const out: any[] = [];
+    for (let from = 0; ; from += 1000) {
+      const { data } = await db.from('product_cleanup_batches')
+        .select('*').order('batch_number').range(from, from + 999);
+      const page = data ?? [];
+      out.push(...page);
+      if (page.length < 1000) break;
+    }
+    return out;
+  };
+
   const [config, batches, log, total, portraits, sold, eligible, queued, deleted, errors, protectedN] = await Promise.all([
     db.from('product_cleanup_config').select('*').eq('id', 1).single().then((r: any) => r.data),
-    db.from('product_cleanup_batches').select('*').order('batch_number').then((r: any) => r.data ?? []),
+    fetchAllBatches(),
     db.from('product_cleanup_log').select('*').order('created_at', { ascending: false }).limit(60).then((r: any) => r.data ?? []),
     count(b => b),
     count(b => b.eq('is_portrait', true)),
